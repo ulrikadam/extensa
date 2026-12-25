@@ -17,7 +17,7 @@ BOUND = [("gemv_bf16", "kSpvGemvBf16"), ("moe_router_top8", "kSpvRouterTop8"),
          ("gdn_recurrent", "kSpvGdnRecurrent"), ("gdn_output", "kSpvGdnOutput")]
 LAYER = [(s, n) for s, n in BOUND if s != "pack_q6"] + [
     ("gemm_q6", "kSpvGemmQ6"), ("gemm_bf16", "kSpvGemmBf16"),
-    ("expert_up", "kSpvExpertUp"), ("expert_down", "kSpvExpertDown"),
+    ("expert_copy", "kSpvExpertCopy"), ("expert_up", "kSpvExpertUp"), ("expert_down", "kSpvExpertDown"),
     ("expert_up_gemm", "kSpvExpertUpGemm"), ("expert_down_gemm", "kSpvExpertDownGemm"),
     ("hc_silu", "kSpvHcSilu"), ("hc_mix", "kSpvHcMix"), ("hc_residual", "kSpvHcResidual"),
     ("swiglu", "kSpvSwiglu"), ("moe_plan", "kSpvMoePlan"), ("moe_shared", "kSpvMoeShared"),

@@ -910,6 +910,42 @@ bool check_cache(Vulkan& gpu) {
     for (uint32_t i = 1; i < 2 * windows; ++i)
         if (!warmed.forward(layers[i % 2], 1, i / 2 * T, window(got, i / 2), {}, err)) return fail("Forward after preload failed");
     if (got != want) return fail("Preloaded and resident layers differ");
+
+    // With a second level in host memory, the same VRAM misses need fewer reads.
+    // Long windows and short ones, which run as one stream, take turns.
+    constexpr uint32_t ram = 128;
+    Engine plain, tiered;
+    for (auto* e : {&plain, &tiered})
+        if (!e->init(gpu, err) || !e->load_layer(2, read, err) || !e->load_layer(3, read, err) ||
+            !e->set_expert_files(2, archive, err) || !e->set_expert_files(3, archive, err) ||
+            !e->init_expert_cache(Engine::kMinCacheSlots, err, e == &tiered ? ram : 0) || !e->expect_experts(uses, err))
+            return fail("Second level setup failed");
+    uint32_t both = 0;
+    do {
+        if (!tiered.preload_experts(loaded, err)) return fail("Second level preload failed");
+        both += loaded;
+    } while (loaded);
+    do {
+        if (!plain.preload_experts(loaded, err)) return fail("Preload failed");
+    } while (loaded);
+    if (both != Engine::kMinCacheSlots + ram || tiered.ram_bytes() != ram * S::kExpertSlotBytes)
+        return fail("Second level size is wrong");
+    std::vector<float> reference = in.residual, one_level = in.residual, two_levels = in.residual;
+    uint32_t short_windows = 0;
+    for (uint32_t at = 0, i = 0; at < windows * T; ++i) {
+        const uint32_t n = std::min(i % 6 == 5 ? T : 1 + i % 8, windows * T - at);
+        const auto part = [&](std::vector<float>& v) { return std::span(v).subspan(size_t(at) * R, size_t(n) * R); };
+        if (!resident.forward(2, 2, at, part(reference), {}, err) || !plain.forward(2, 2, at, part(one_level), {}, err) ||
+            !tiered.forward(2, 2, at, part(two_levels), {}, err)) return fail("Second level forward failed");
+        short_windows += n <= 8;
+        at += n;
+    }
+    const auto a = plain.cache_stats(), b = tiered.cache_stats();
+    if (one_level != reference || two_levels != reference) return fail("Second level changes the result");
+    if (a.lookups != b.lookups || a.misses != b.misses || a.ram_hits || !b.ram_hits || b.file_bytes >= a.file_bytes)
+        return fail("Second level decisions are wrong");
+    std::printf("Host memory level of %u experts: %u streams, %llu of %llu misses served, bit-exact PASS\n", ram, short_windows,
+                (unsigned long long)b.ram_hits, (unsigned long long)b.misses);
     std::printf("Preload of %u experts in %u steps, first window misses=%u as expected, bit-exact PASS\n", total, steps, absent);
     std::printf("Expert cache slots=%u lookups=%llu misses=%llu, host and safetensors bit-exact, evictions as modelled PASS\n",
                 Engine::kMinCacheSlots, (unsigned long long)lookups, (unsigned long long)misses);

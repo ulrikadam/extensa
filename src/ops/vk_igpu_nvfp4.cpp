@@ -279,6 +279,14 @@ bool VkIgpuNvfp4::init(void* host_arena_base, uint64_t host_arena_bytes, std::st
                 break;
             }
         }
+        // Prefer a queue without graphics, so that long work does not hold up
+        // the desktop.
+        for (uint32_t q = 0; discrete && q < n_qf; ++q) {
+            if ((qfs[q].queueFlags & 0x3u) == 0x2u) {
+                found_qf = static_cast<int32_t>(q);
+                break;
+            }
+        }
         if (found_qf < 0) continue;
 
         gpu = pd;
@@ -320,8 +328,9 @@ bool VkIgpuNvfp4::init(void* host_arena_base, uint64_t host_arena_bytes, std::st
     VkDeviceQueueCreateInfo qci{2, nullptr, 0, comp_qf, 1, &prio};
     VkPhysicalDeviceFeatures feats{};
     feats.shaderInt64 = feats.shaderInt16 = 1;
-    VkPhysicalDeviceSubgroupSizeControlFeatures sg_feat{1000225002, nullptr, 1, 0};
-    VkPhysicalDeviceBufferDeviceAddressFeatures addr{1000257000, use_req_sg32 ? &sg_feat : nullptr, 1, 0, 0};
+    VkPhysicalDeviceTimelineSemaphoreFeatures timeline{1000207000, nullptr, 1};  // required since Vulkan 1.2
+    VkPhysicalDeviceSubgroupSizeControlFeatures sg_feat{1000225002, &timeline, 1, 0};
+    VkPhysicalDeviceBufferDeviceAddressFeatures addr{1000257000, use_req_sg32 ? static_cast<void*>(&sg_feat) : &timeline, 1, 0, 0};
     VkPhysicalDeviceShaderFloat16Int8Features fp16{1000082000, &addr, 1, 0};
     const char* host_ext = "VK_EXT_external_memory_host";
     VkDeviceCreateInfo dci{3, &fp16, 0, 1, &qci, 0, nullptr, discrete ? 0u : 1u, discrete ? nullptr : &host_ext, &feats};

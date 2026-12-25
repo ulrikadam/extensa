@@ -33,6 +33,7 @@ public:
         uint32_t context{Qwen4A3BShape::kIdxBudget};  // tokens, a multiple of 4
         uint32_t snapshots{0};
         uint32_t banks{1};  // attention caches shared by the snapshots, see VkLayers
+        uint32_t ram_slots{0};  // experts kept in host memory after they leave VRAM, at most
     };
     // `gpu` must be an initialized discrete device and outlive this object.
     bool init(ops::VkIgpuNvfp4& gpu, const std::string& model_dir, uint32_t expert_slots, std::string& err,
@@ -41,6 +42,8 @@ public:
     // Expert slots that leave about 3 GiB of VRAM beyond the dense weights for
     // the desktop and other programs.
     static uint32_t default_expert_slots(const ops::VkIgpuNvfp4& gpu, const Memory& memory);
+    // Memory::ram_slots that leave 4 GiB of the available host memory free.
+    static uint32_t default_ram_slots();
 
     // Append 1..max_window() tokens. `logits` receives one row for each of the
     // last logits.size() / vocab tokens, and may be empty. After a

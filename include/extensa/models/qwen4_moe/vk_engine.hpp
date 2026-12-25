@@ -20,10 +20,11 @@ namespace extensa::models::qwen4_moe {
 class VkEngine {
 public:
     static constexpr uint32_t kSnapshots = 6, kBanks = 3;  // up to three separate conversations
-    static constexpr VkModel::Memory memory(uint32_t context) { return {context, kSnapshots, kBanks}; }
+    static constexpr VkModel::Memory memory(uint32_t context, uint32_t ram_slots = 0) { return {context, kSnapshots, kBanks, ram_slots}; }
 
     // `gpu` must be an initialized discrete device and outlive this object.
-    bool init(ops::VkIgpuNvfp4& gpu, const std::string& model_dir, uint32_t expert_slots, uint32_t context, std::string& err);
+    bool init(ops::VkIgpuNvfp4& gpu, const std::string& model_dir, uint32_t expert_slots, uint32_t ram_slots, uint32_t context,
+              std::string& err);
 
     bool prefill_cached(const std::vector<int32_t>& prompt, uint32_t& cached, std::string& err, uint32_t sys_prefix_hint,
                         const std::vector<uint32_t>& hints, CancelCheck cancel, bool* cancelled);

@@ -50,6 +50,7 @@ constexpr uint32_t kDefaultContext = 32768, kMaxContext = extensa::models::qwen4
 struct Options {
     std::string command, model_dir, prompt, ids_file, effort{"low"};
     uint32_t max_tokens{128}, expert_slots{0}, ctx{kDefaultContext};
+    float ram_cache{-1};  // GiB, negative: automatic
     bool raw{false}, temperature_set{false};
     std::string model_name{"qwen4-35b-a3b"}, cors_origin, expert_profile;
     uint32_t port{8087}, idle_sleep{0};
@@ -66,7 +67,7 @@ void print_usage() {
         "                   [--temp F] [--top-p F] [--top-k N] [--rep-penalty F] [--seed N]\n"
         "  extensa serve    <model_dir> [--port N] [--model-name ID] [--cors-origin ORIGIN] [--idle-sleep SEC]\n"
         "                   [--ctx N] [--effort LEVEL] [--expert-slots N] [--temp F] [--top-p F] [--top-k N]\n"
-        "                   [--expert-profile PATH]\n"
+        "                   [--expert-profile PATH] [--ram-cache GIB]\n"
         "  extensa tokenize <model_dir> (--prompt TEXT | --prompt-file PATH) [--effort LEVEL] [--raw]\n"
         "  extensa --help\n"
         "\n"
@@ -79,6 +80,8 @@ void print_usage() {
         "  --effort LEVEL: off, minimal, low (default), medium, high, xhigh, or a number in [0, 1].\n"
         "  --raw sends the prompt without the chat template.\n"
         "  --expert-slots N: experts kept in VRAM, 1.69 MiB each (default: sized from the GPU memory).\n"
+        "  --ram-cache GIB: RAM for experts that do not fit in VRAM, 0 for none. By default serve\n"
+        "  uses what is available when it starts, less 4 GiB.\n"
         "  --expert-profile PATH: file that keeps the use count of each expert. generate and serve\n"
         "  update it when they end, and serve loads the most used experts while it is idle.\n"
         "  Default: extensa/warm-cache in the user cache directory.\n"
@@ -125,7 +128,7 @@ bool parse(const std::vector<std::string>& args, Options& o, std::string& err) {
             return std::ranges::any_of(names, [&](const char* n) { return a == n; });
         };
         const bool known = any({"--effort", "--ctx", "--expert-slots", "--expert-profile", "--temp", "--top-p", "--top-k"}) ||
-                           (serve ? any({"--port", "--model-name", "--cors-origin", "--idle-sleep"})
+                           (serve ? any({"--port", "--model-name", "--cors-origin", "--idle-sleep", "--ram-cache"})
                                   : any({"--prompt", "--prompt-file", "--prompt-ids-file", "--max-tokens",
                                          "--rep-penalty", "--seed"}));
         if (!known || i + 1 == args.size()) {
@@ -141,6 +144,7 @@ bool parse(const std::vector<std::string>& args, Options& o, std::string& err) {
         else if (a == "--max-tokens") ok = parse_number(v, o.max_tokens, 1u, kMaxContext);
         else if (a == "--ctx") ok = parse_number(v, o.ctx, 256u, kMaxContext);
         else if (a == "--expert-slots") ok = parse_number(v, o.expert_slots, extensa::models::qwen4_moe::VkLayers::kMinCacheSlots, S::kTotalExperts);
+        else if (a == "--ram-cache") ok = parse_number(v, o.ram_cache, 0.0f, 64.0f);
         else if (a == "--expert-profile") ok = !(o.expert_profile = v).empty();
         else if (a == "--temp") ok = o.temperature_set = parse_number(v, p.temperature, 0.0f, 100.0f);
         else if (a == "--port") ok = parse_number(v, o.port, 0u, 65535u);
@@ -272,15 +276,18 @@ int serve(const Options& o, const extensa::tokenizer::TiktokenTokenizer& tok) {
             return nullptr;
         }
         const uint32_t slots = o.expert_slots ? o.expert_slots : Model::default_expert_slots(next->gpu, Engine::memory(o.ctx));
-        if (!next->engine.init(next->gpu, o.model_dir, slots, o.ctx, err)) return nullptr;
+        const uint32_t ram_slots = o.ram_cache < 0 ? Model::default_ram_slots()
+                                                   : uint32_t(double(o.ram_cache) * (1ull << 30) / S::kExpertSlotBytes);
+        if (!next->engine.init(next->gpu, o.model_dir, slots, ram_slots, o.ctx, err)) return nullptr;
         next->facade = server::bind_serve_engine(&next->engine);
         load_profile(o, next->engine.model());
         preloading = true;
         preloaded = 0;
         loaded = std::move(next);
-        std::fprintf(stderr, "[extensa] %s | ready in %.1fs, %u/%u expert slots, %.1f GiB VRAM\n",
+        std::fprintf(stderr, "[extensa] %s | ready in %.1fs, %u/%u expert slots, %.1f GiB VRAM, %.1f GiB RAM\n",
                      info.substr(0, info.find(" (")).c_str(), seconds(start), slots, S::kTotalExperts,
-                     double(loaded->engine.model().layers().vram_bytes()) / (1ull << 30));
+                     double(loaded->engine.model().layers().vram_bytes()) / (1ull << 30),
+                     double(loaded->engine.model().layers().ram_bytes()) / (1ull << 30));
         return &loaded->facade;
     };
     hooks.sleep_now = [&] {

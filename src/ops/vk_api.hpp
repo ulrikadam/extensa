@@ -307,6 +307,31 @@ struct VkSubmitInfo {
     uint32_t signalSemaphoreCount;
     const void* pSignalSemaphores;
 };
+struct VkTimelineSemaphoreSubmitInfo {
+    uint32_t sType;
+    const void* pNext;
+    uint32_t waitSemaphoreValueCount;
+    const uint64_t* pWaitSemaphoreValues;
+    uint32_t signalSemaphoreValueCount;
+    const uint64_t* pSignalSemaphoreValues;
+};
+struct VkSemaphoreTypeCreateInfo {
+    uint32_t sType;
+    const void* pNext;
+    uint32_t semaphoreType;  // 1: timeline
+    uint64_t initialValue;
+};
+struct VkSemaphoreSignalInfo {
+    uint32_t sType;
+    const void* pNext;
+    uint64_t semaphore;
+    uint64_t value;
+};
+struct VkPhysicalDeviceTimelineSemaphoreFeatures {
+    uint32_t sType;
+    void* pNext;
+    uint32_t timelineSemaphore;
+};
 struct VkFenceCreateInfo {
     uint32_t sType;
     const void* pNext;

@@ -97,6 +97,13 @@ uint32_t VkModel::default_expert_slots(const ops::VkIgpuNvfp4& gpu, const Memory
     return uint32_t(std::clamp<uint64_t>(slots, VkLayers::kMinCacheSlots, S::kTotalExperts));
 }
 
+uint32_t VkModel::default_ram_slots() {
+    uint64_t total = 0, available = 0, swap = 0;
+    compat::query_host_mem_bytes(total, available, swap);
+    const uint64_t reserve = 4ull << 30;
+    return uint32_t(std::min<uint64_t>(available > reserve ? (available - reserve) / S::kExpertSlotBytes : 0, S::kTotalExperts));
+}
+
 bool VkModel::init_ple(std::string& err) {
     auto meta = [&](const char* name, void* dst, size_t bytes) {
         const auto* t = archive_.find(kPle + name);
@@ -153,7 +160,7 @@ bool VkModel::init(ops::VkIgpuNvfp4& gpu, const std::string& model_dir, uint32_t
         if (!layers_.load_layer(l, read, err) || !layers_.set_expert_files(l, archive_, err)) return false;
     if (memory.snapshots && !layers_.init_snapshots(memory.snapshots, memory.banks, err)) return false;
     marks_.resize(memory.snapshots);
-    if (!layers_.load_head(archive_, err) || !layers_.init_expert_cache(expert_slots, err)) return false;
+    if (!layers_.load_head(archive_, err) || !layers_.init_expert_cache(expert_slots, err, memory.ram_slots)) return false;
     embed_bits_.resize(size_t(W) * H);
     ple_bits_.resize(size_t(W) * H);
     residual_.resize(size_t(W) * S::kHcStreamDim);

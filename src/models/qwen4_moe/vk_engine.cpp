@@ -17,9 +17,9 @@ bool starts_with(std::span<const int32_t> tokens, std::span<const int32_t> prefi
 }
 }  // namespace
 
-bool VkEngine::init(ops::VkIgpuNvfp4& gpu, const std::string& model_dir, uint32_t expert_slots, uint32_t context,
-                    std::string& err) {
-    if (!model_.init(gpu, model_dir, expert_slots, err, memory(context))) return false;
+bool VkEngine::init(ops::VkIgpuNvfp4& gpu, const std::string& model_dir, uint32_t expert_slots, uint32_t ram_slots,
+                    uint32_t context, std::string& err) {
+    if (!model_.init(gpu, model_dir, expert_slots, err, memory(context, ram_slots))) return false;
     expert_slots_ = expert_slots;
     history_.reserve(max_ctx());
     logits_.resize(S::kVocabSize);

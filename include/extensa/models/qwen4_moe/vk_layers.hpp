@@ -66,10 +66,11 @@ public:
     // always fits. The least valuable expert is evicted, scoring each use with
     // the exponential decay of the CUDA engine.
     static constexpr uint32_t kMinCacheSlots = Qwen4A3BShape::kNumExperts;
-    bool init_expert_cache(uint32_t slots, std::string& err);
+    // Evicted experts move to at most `ram_slots` slots of host memory, which
+    // are several times faster to read than the disk. Fewer if memory is short.
+    bool init_expert_cache(uint32_t slots, std::string& err, uint32_t ram_slots = 0);
     // Read the layer's remaining experts from the original safetensors files on
-    // a cache miss. Reads are buffered, so the OS page cache acts as a second
-    // level in whatever RAM is free. All layers must use the same archive.
+    // a cache miss. All layers must use the same archive.
     bool set_expert_files(uint32_t layer, const SafeTensorsArchive& archive, std::string& err);
     // Copy one expert from host memory on a cache miss. The slot must stay
     // valid until release().
@@ -82,7 +83,8 @@ public:
     // be finite and not negative.
     bool expect_experts(std::span<const float> uses, std::string& err);
     // Copy the next few expected experts to free cache slots, the most used
-    // first. `loaded` is zero once none is left or the cache is full.
+    // first: VRAM, then host memory. `loaded` is zero once none is left or the
+    // cache is full.
     bool preload_experts(uint32_t& loaded, std::string& err);
 
     // Advance layers [first, first + count) over a window of 1..kMaxWindow tokens.
@@ -128,12 +130,14 @@ public:
     bool healthy() const;  // false once a GPU submission has failed
     struct CacheStats {
         uint64_t lookups{0};     // distinct experts per layer and window
-        uint64_t misses{0};
+        uint64_t misses{0};      // not in VRAM
+        uint64_t ram_hits{0};    // misses served by the host memory slots
         uint64_t file_bytes{0};
         double load_ms{0};       // host time spent filling the staging buffer
     };
     CacheStats cache_stats() const;
     uint64_t vram_bytes() const;
+    uint64_t ram_bytes() const;  // host memory slots of the expert cache
     uint32_t last_submissions() const;  // queue submissions made by the last forward()
 
 private:
