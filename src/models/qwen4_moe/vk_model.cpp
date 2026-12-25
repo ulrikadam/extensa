@@ -18,6 +18,8 @@ namespace extensa::models::qwen4_moe {
 namespace {
 using S = Qwen4A3BShape;
 constexpr uint32_t H = S::kHiddenSize, W = VkLayers::kMaxWindow;
+constexpr uint32_t kShortDraft = 3;
+constexpr uint64_t kSelectorBytes = 2ull * S::kVocabSize * VkLayers::kDraftRank * sizeof(uint16_t);
 const std::string kPle = "model.language_model.layers.1.ple.ple_embedding.";
 
 float decode_e4m3(uint32_t b) {
@@ -47,6 +49,26 @@ ExpertProfile read_profile(const std::filesystem::path& path) {
         return {};
     return p;
 }
+
+float from_bf16(uint16_t v) { return std::bit_cast<float>(uint32_t(v) << 16); }
+
+// Draw from tokens sorted by falling logits. Returns an index.
+size_t draw(std::span<const std::pair<float, int32_t>> top, const SamplingParams& params, uint32_t position) {
+    if (params.temperature <= 0) return 0;
+    std::array<double, 64> small;
+    std::vector<double> large(top.size() > small.size() ? top.size() : 0);
+    double* weight = large.empty() ? small.data() : large.data();
+    double total = 0;
+    for (size_t i = 0; i < top.size(); ++i) total += weight[i] = std::exp((double(top[i].first) - top[0].first) / params.temperature);
+    size_t cut = 0;
+    double kept = 0;
+    do kept += weight[cut++];
+    while (cut < top.size() && kept < params.top_p * total);
+    double r = ops::philox_u01(params.seed, position, ops::kPhiloxSample) * kept;
+    for (size_t i = 0; i + 1 < cut; ++i)
+        if ((r -= weight[i]) <= 0) return i;
+    return cut - 1;
+}
 }  // namespace
 
 int32_t sample_logits(std::span<float> logits, std::span<const int32_t> recent, const SamplingParams& params,
@@ -69,25 +91,15 @@ int32_t sample_logits(std::span<float> logits, std::span<const int32_t> recent, 
         top.resize(ranked);
         std::erase_if(top, [&](const auto& t) { return !allowed(t.second); });
         if (top.empty()) return -1;
-        if (params.temperature <= 0) return top[0].second;
         k = std::min(k, top.size());
     }
-    std::vector<double> weight(k);
-    double total = 0;
-    for (size_t i = 0; i < k; ++i) total += weight[i] = std::exp((double(top[i].first) - top[0].first) / params.temperature);
-    size_t cut = 0;
-    double kept = 0;
-    do kept += weight[cut++];
-    while (cut < k && kept < params.top_p * total);
-    double r = ops::philox_u01(params.seed, position, ops::kPhiloxSample) * kept;
-    for (size_t i = 0; i + 1 < cut; ++i)
-        if ((r -= weight[i]) <= 0) return top[i].second;
-    return top[cut - 1].second;
+    return top[draw(std::span(top).first(k), params, position)].second;
 }
 
 uint32_t VkModel::default_expert_slots(const ops::VkIgpuNvfp4& gpu, const Memory& memory) {
     // Measured dense weights and buffers, then headroom.
-    const uint64_t reserve = ((2332ull + 3072ull) << 20) + memory.snapshots * VkLayers::snapshot_bytes() +
+    const uint64_t drafter = memory.drafter.empty() ? 0 : 260;
+    const uint64_t reserve = ((2440ull + drafter + 3072ull) << 20) + memory.snapshots * VkLayers::snapshot_bytes() +
                              memory.banks * VkLayers::kv_bytes(memory.context);
     uint64_t vram = 0;
     if (const auto* ctx = gpu.context())
@@ -97,10 +109,10 @@ uint32_t VkModel::default_expert_slots(const ops::VkIgpuNvfp4& gpu, const Memory
     return uint32_t(std::clamp<uint64_t>(slots, VkLayers::kMinCacheSlots, S::kTotalExperts));
 }
 
-uint32_t VkModel::default_ram_slots() {
+uint32_t VkModel::default_ram_slots(const Memory& memory) {
     uint64_t total = 0, available = 0, swap = 0;
     compat::query_host_mem_bytes(total, available, swap);
-    const uint64_t reserve = 4ull << 30;
+    const uint64_t reserve = (4ull << 30) + (memory.drafter.empty() ? 0 : kSelectorBytes);
     return uint32_t(std::min<uint64_t>(available > reserve ? (available - reserve) / S::kExpertSlotBytes : 0, S::kTotalExperts));
 }
 
@@ -158,15 +170,38 @@ bool VkModel::init(ops::VkIgpuNvfp4& gpu, const std::string& model_dir, uint32_t
     const auto read = VkLayers::safetensors(archive_);
     for (uint32_t l = 0; l < S::kNumLayers; ++l)
         if (!layers_.load_layer(l, read, err) || !layers_.set_expert_files(l, archive_, err)) return false;
-    if (memory.snapshots && !layers_.init_snapshots(memory.snapshots, memory.banks, err)) return false;
+    if (!layers_.load_head(archive_, err) || (!memory.drafter.empty() && !init_drafter(memory.drafter, err)) ||
+        (memory.snapshots && !layers_.init_snapshots(memory.snapshots, memory.banks, err)) ||
+        !layers_.init_expert_cache(expert_slots, err, memory.ram_slots)) return false;
     marks_.resize(memory.snapshots);
-    if (!layers_.load_head(archive_, err) || !layers_.init_expert_cache(expert_slots, err, memory.ram_slots)) return false;
     embed_bits_.resize(size_t(W) * H);
     ple_bits_.resize(size_t(W) * H);
     residual_.resize(size_t(W) * S::kHcStreamDim);
     ple_.resize(size_t(W) * H);
     reads_.reserve(W * (S::kPleNumHeads + 1));
     embed_ = embed;
+    return true;
+}
+
+bool VkModel::init_drafter(const std::string& dir, std::string& err) {
+    constexpr int32_t kMask = 248077;
+    SafeTensorsArchive archive;
+    if (!archive.open(dir, err) || !layers_.load_drafter(archive, err)) {
+        err = "DFlash2 drafter: " + err;
+        return false;
+    }
+    const auto read = VkLayers::safetensors(archive);
+    predecessor_.resize(size_t(S::kVocabSize) * VkLayers::kDraftRank);
+    successor_.resize(predecessor_.size());
+    std::vector<uint16_t> mask(H);
+    const auto* embed = archive_.find("model.language_model.embed_tokens.weight");
+    const IoReadReq row{embed->shard_index, embed->file_offset + uint64_t(kMask) * H * sizeof(uint16_t),
+                        H * uint32_t(sizeof(uint16_t)), mask.data()};
+    if (!read("candidate_selector.predecessor_codebook", S::kVocabSize, VkLayers::kDraftRank, VkLayers::Kind::Bf16, predecessor_.data(), err) ||
+        !read("candidate_selector.successor_codebook", S::kVocabSize, VkLayers::kDraftRank, VkLayers::Kind::Bf16, successor_.data(), err) ||
+        !disk_.read_batch(&row, 1, err)) return false;
+    draft_x_.resize(size_t(kMaxTry) * H);
+    for (size_t i = H; i < draft_x_.size(); ++i) draft_x_[i] = from_bf16(mask[i % H]);
     return true;
 }
 
@@ -261,6 +296,122 @@ bool VkModel::read_inputs(std::span<const int32_t> tokens, std::string& err) {
     prev1_ = prev1;
     prev2_ = prev2;
     return true;
+}
+
+bool VkModel::draft(int32_t next, const SamplingParams& params, std::span<Guess> out, std::string& err) {
+    if (!has_drafter() || out.empty() || out.size() >= kMaxTry || next < 0 || uint32_t(next) >= S::kVocabSize) {
+        err = "no drafter, or token outside the vocabulary";
+        return false;
+    }
+    const IoReadReq row{embed_->shard_index, embed_->file_offset + uint64_t(next) * H * sizeof(uint16_t),
+                        H * uint32_t(sizeof(uint16_t)), embed_bits_.data()};
+    if (!disk_.read_batch(&row, 1, err)) return false;
+    for (uint32_t i = 0; i < H; ++i) draft_x_[i] = from_bf16(embed_bits_[i]);
+    std::array<VkLayers::DraftRow, kMaxTry - 1> rows;
+    const auto raw = std::span(rows).first(out.size());
+    if (!layers_.draft(std::span<const float>(draft_x_).first((out.size() + 1) * H), raw, err)) return false;
+    constexpr uint32_t R = VkLayers::kDraftRank, K = VkLayers::kDraftTopK;
+    for (uint32_t t = 0; t < out.size(); ++t) {
+        const uint16_t* before = predecessor_.data() + size_t(next) * R;
+        std::array<float, R> f;
+        for (uint32_t r = 0; r < R; ++r) f[r] = from_bf16(before[r]) * raw[t].features[r];
+        std::array<std::pair<float, int32_t>, K> top;
+        for (uint32_t k = 0; k < K; ++k) {
+            const uint16_t* after = successor_.data() + size_t(raw[t].ids[k]) * R;
+            float score = raw[t].logits[k];
+            for (uint32_t r = 0; r < R; ++r) score += f[r] * from_bf16(after[r]);
+            top[k] = {score, raw[t].ids[k]};
+        }
+        std::ranges::sort(top, [](const auto& a, const auto& b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
+        const size_t pick = draw(top, params, pos_ + 1 + t);
+        double total = 0;
+        for (const auto& c : top) total += std::exp(double(c.first) - top[0].first);
+        next = top[pick].second;
+        out[t] = {next, float(std::exp(double(top[pick].first) - top[0].first) / total)};
+    }
+    return true;
+}
+
+bool VkModel::try_tokens(std::span<const int32_t> tokens, std::span<float> logits, std::string& err) {
+    tried_count_ = 0;
+    if (!has_drafter() || tokens.empty() || tokens.size() > kMaxTry) {
+        err = "invalid speculative window";
+        return false;
+    }
+    const auto prev1 = prev1_, prev2 = prev2_;
+    const bool ok = read_inputs(tokens, err) &&
+                    layers_.forward(0, S::kNumLayers, pos_, std::span(residual_).first(tokens.size() * S::kHcStreamDim),
+                                    std::span<const float>(ple_).first(tokens.size() * H), err, nullptr, logits, true);
+    prev1_ = prev1;
+    prev2_ = prev2;
+    if (!ok) return false;
+    std::ranges::copy(tokens, tried_.begin());
+    tried_count_ = uint32_t(tokens.size());
+    return true;
+}
+
+bool VkModel::keep(uint32_t count, std::string& err) {
+    if (!count || count > tried_count_) {
+        err = "more tokens to keep than were tried";
+        return false;
+    }
+    if (!layers_.keep(count, err)) return false;
+    prev2_ = count > 1 ? tried_[count - 2] : prev1_;
+    prev1_ = tried_[count - 1];
+    pos_ += count;
+    tried_count_ = 0;
+    return true;
+}
+
+bool VkModel::speculate(int32_t next, uint32_t limit, const SamplingParams& params, const Choose& choose,
+                        std::vector<int32_t>& out, std::string& err) {
+    out.clear();
+    // Measured on an RX 7800 XT, with the time of one more token in the window
+    // as the unit: a draft with an empty window, and a plain step.
+    constexpr double kFixed = 1.8, kPlain = 2.35;
+    bool drafted = false;
+    double expected = 1;  // tokens this step should give
+    std::array<int32_t, kMaxTry> window{next};
+    uint32_t n = 1;
+    limit = std::min({limit, draft_rows_ + 1, layers_.context() - pos_});
+    if (pause_ && has_drafter()) --pause_;
+    else if (limit > 1 && has_drafter()) drafted = true;
+    if (drafted) {
+        std::array<Guess, kMaxTry - 1> guesses;
+        if (!draft(next, params, std::span(guesses).first(limit - 1), err)) return false;
+        double reached = 1, tokens = 1;
+        for (uint32_t i = 1; i < limit; ++i) {
+            window[i] = guesses[i - 1].token;
+            tokens += reached *= guesses[i - 1].confidence;
+            if (tokens / (kFixed + i + 1) > expected / (kFixed + n)) {
+                expected = tokens;
+                n = i + 1;
+            }
+        }
+    }
+    tried_logits_.resize(size_t(kMaxTry) * S::kVocabSize);
+    const auto logits = std::span(tried_logits_).first(size_t(n) * S::kVocabSize);
+    const auto tokens = std::span<const int32_t>(window).first(n);
+    if (n == 1 ? !forward(tokens, logits, err) : !try_tokens(tokens, logits, err)) return false;
+    const uint32_t first = n == 1 ? pos_ : pos_ + 1;  // position of the token after `next`
+    for (uint32_t i = 0; i < n; ++i)
+        if (!choose(logits.subspan(size_t(i) * S::kVocabSize, S::kVocabSize), first + i) || i + 1 == n || out.back() != window[i + 1]) break;
+    last_logits_ = logits.subspan((out.size() - 1) * S::kVocabSize, S::kVocabSize);
+    if (drafted) {
+        draft_rows_ = out.size() > kShortDraft ? kMaxTry - 1 : kShortDraft;
+        ++speculation_.steps;
+        speculation_.guesses += n - 1;
+        speculation_.tokens += out.size();
+        profit_ += (expected - (kFixed + n) / kPlain - profit_) / 8;
+        if (profit_ < 0) {
+            profit_ = 0;  // so that one good draft is enough to go on
+            pause_ = next_pause_;
+            next_pause_ = std::min(2 * next_pause_, 16u);
+        } else if (profit_ > 0.1) {
+            next_pause_ = 4;
+        }
+    }
+    return n == 1 || keep(uint32_t(out.size()), err);
 }
 
 bool VkModel::forward(std::span<const int32_t> tokens, std::span<float> logits, std::string& err) {

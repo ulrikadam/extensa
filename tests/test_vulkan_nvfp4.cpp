@@ -504,15 +504,16 @@ int main(int argc, char** argv) {
     const bool cache = argc >= 2 && argc <= 4 && std::strcmp(argv[1], "--cache") == 0;
     const bool indexer = argc >= 2 && argc <= 4 && std::strcmp(argv[1], "--index") == 0;
     const bool model = (argc == 5 || argc == 6) && std::strcmp(argv[1], "--model") == 0;
+    const bool draft = argc == 7 && std::strcmp(argv[1], "--draft") == 0;
     char* end = nullptr;
     const unsigned long index = (layer || cache) && argc == 4 ? std::strtoul(argv[3], &end, 10) : cache ? 512 : 0;
     const bool bad_index = index >= (cache ? S::kTotalExperts + 1 : S::kNumLayers) || (end && (end == argv[3] || *end));
-    if (bad_index || (!layer && !cache && !indexer && !model && !gdn && !attention && !tensor && !routed && (argc > 2 || (argc == 2 && std::strncmp(argv[1], "--", 2) == 0)))) {
-        std::fprintf(stderr, "Usage: extensa-vulkan-test [[--routed] model_dir | --q6 model_dir tensor_name | --attention [model_dir] | --gdn [model_dir] | --layer [model_dir [index]] | --cache [model_dir [slots]] | --index [model_dir [tokens]] | --model model_dir token_file slots [generate]]\n");
+    if (bad_index || (!layer && !cache && !indexer && !model && !draft && !gdn && !attention && !tensor && !routed && (argc > 2 || (argc == 2 && std::strncmp(argv[1], "--", 2) == 0)))) {
+        std::fprintf(stderr, "Usage: extensa-vulkan-test [[--routed] model_dir | --q6 model_dir tensor_name | --attention [model_dir] | --gdn [model_dir] | --layer [model_dir [index]] | --cache [model_dir [slots]] | --index [model_dir [tokens]] | --model model_dir token_file slots [generate] | --draft model_dir drafter_dir token_file slots generate]\n");
         return 2;
     }
     std::mt19937 rng(7800);
-    std::vector<uint8_t> arena((tensor || attention || gdn || layer || cache || model ? 1 : 3 * S::kTopK) * S::kExpertSlotBytes);
+    std::vector<uint8_t> arena((tensor || attention || gdn || layer || cache || model || draft ? 1 : 3 * S::kTopK) * S::kExpertSlotBytes);
     std::string info;
     Vulkan gpu;
     if (!gpu.init(arena.data(), arena.size(), info, Vulkan::Device::Discrete)) {
@@ -523,6 +524,8 @@ int main(int argc, char** argv) {
     if (tensor) return check_q6_tensor(gpu, argv[2], argv[3]) ? 0 : 1;
     if (model) return test_vulkan_model(gpu, argv[2], argv[3], uint32_t(std::strtoul(argv[4], nullptr, 10)),
                                         argc == 6 ? uint32_t(std::strtoul(argv[5], nullptr, 10)) : 0) ? 0 : 1;
+    if (draft) return test_vulkan_draft(gpu, argv[2], argv[3], argv[4], uint32_t(std::strtoul(argv[5], nullptr, 10)),
+                                        uint32_t(std::strtoul(argv[6], nullptr, 10))) ? 0 : 1;
     if (indexer) return test_vulkan_index(gpu, argc >= 3 ? argv[2] : nullptr,
                                           argc == 4 ? uint32_t(std::strtoul(argv[3], nullptr, 10)) : 4096) ? 0 : 1;
     if (cache) return test_vulkan_cache(gpu, argc >= 3 ? argv[2] : nullptr, uint32_t(index)) ? 0 : 1;

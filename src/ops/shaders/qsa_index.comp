@@ -37,5 +37,6 @@ void main() {
             pc.index_k.v[(pos >> 2) * 32u + lane] = normalize_rotate(k, pc.params.index_k_gain[lane], pos - 3u);
         }
     }
+    if (pc.keep_tail != 0u) return;
     for (uint i = 0; i < 3u; ++i) pc.index_tail.v[i * 32u + lane] = tail[i];
 }

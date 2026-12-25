@@ -1,6 +1,11 @@
 // Matrix-matrix kernels compute ROWS x TOKENS outputs per subgroup. Lanes share
 // the columns, so weights are read once for all tokens and activations once for
 // all rows. sum[row * TOKENS + token] is the part of one lane.
+// Built for windows of up to 2, 4 and more tokens.
+#ifndef TOKENS
+#define TOKENS 8u
+#endif
+const uint ROWS = TOKENS == 2u ? 16u : 8u;
 const uint SUMS = ROWS * TOKENS;
 float sum[SUMS];
 

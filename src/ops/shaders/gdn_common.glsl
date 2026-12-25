@@ -41,7 +41,10 @@ layout(push_constant) uniform Push {
 layout(std430, binding = 0) readonly buffer Input {
     uint layer;
     uint batch;
-    uint flags; // bit 0 starts from zero, bit 1 commits state and convolution history
+    // Bit 0 starts from zero, bit 1 commits state and convolution history, bit 2
+    // rounds the state after each token. Bit 3 commits the first tokens of an
+    // earlier dispatch, whose other results stay as they are.
+    uint flags;
     float eps;
     vec4 conv[8192];
     float dt_bias[32];

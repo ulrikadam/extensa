@@ -16,13 +16,14 @@ BOUND = [("gemv_bf16", "kSpvGemvBf16"), ("moe_router_top8", "kSpvRouterTop8"),
          ("qsa_decode", "kSpvQsaDecode"), ("gdn_prep", "kSpvGdnPrep"),
          ("gdn_recurrent", "kSpvGdnRecurrent"), ("gdn_output", "kSpvGdnOutput")]
 LAYER = [(s, n) for s, n in BOUND if s != "pack_q6"] + [
-    ("gemm_q6", "kSpvGemmQ6"), ("gemm_bf16", "kSpvGemmBf16"),
+    ("gemm_q6", "kSpvGemmQ6"), ("gemm_q6:TOKENS=4u", "kSpvGemmQ6Small"), ("gemm_bf16", "kSpvGemmBf16"),
     ("expert_copy", "kSpvExpertCopy"), ("expert_up", "kSpvExpertUp"), ("expert_down", "kSpvExpertDown"),
     ("expert_up_gemm", "kSpvExpertUpGemm"), ("expert_down_gemm", "kSpvExpertDownGemm"),
     ("hc_silu", "kSpvHcSilu"), ("hc_mix", "kSpvHcMix"), ("hc_residual", "kSpvHcResidual"),
     ("swiglu", "kSpvSwiglu"), ("moe_plan", "kSpvMoePlan"), ("moe_shared", "kSpvMoeShared"),
     ("ple_gate", "kSpvPleGate"), ("ple_conv", "kSpvPleConv"), ("qsa_index", "kSpvQsaIndex"),
-    ("qsa_score", "kSpvQsaScore"), ("qsa_select", "kSpvQsaSelect")]
+    ("qsa_score", "kSpvQsaScore"), ("qsa_select", "kSpvQsaSelect"),
+    ("df_conv", "kSpvDfConv"), ("df_prep", "kSpvDfPrep"), ("df_attention", "kSpvDfAttention")]
 
 
 def embed(path, namespace, shaders, flags=()):
@@ -31,7 +32,8 @@ def embed(path, namespace, shaders, flags=()):
     with tempfile.TemporaryDirectory() as tmp:
         spv = pathlib.Path(tmp) / "shader.spv"
         for source, name in shaders:
-            subprocess.run(["glslc", "--target-env=vulkan1.3", "-O", *flags, SHADERS / (source + ".comp"),
+            source, *defines = source.split(":")
+            subprocess.run(["glslc", "--target-env=vulkan1.3", "-O", *flags, *("-D" + d for d in defines), SHADERS / (source + ".comp"),
                             "-o", spv], check=True)
             subprocess.run(["spirv-val", "--target-env", "vulkan1.3", spv], check=True)
             words = [f"0x{value:08x}u," for value, in struct.iter_unpack("<I", spv.read_bytes())]

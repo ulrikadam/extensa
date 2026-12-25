@@ -31,9 +31,9 @@ void main() {
     uint first = pc.plan.first[u], count = pc.plan.count[u];
     for (uint k = 0u; k < count; ++k) {
         uint pair = pc.plan.pairs[first + k], at = pair * 128u + (lane << 1);
-        float a = dot8(dw[0], dw[1], f16vec4(pc.x.v[at]), f16vec4(pc.x.v[at + 1u])) * ds[0];
-        float b = dot8(dw[2], dw[3], f16vec4(pc.x.v[at + 64u]), f16vec4(pc.x.v[at + 65u])) * ds[1];
-        float sum = subgroupAdd(a + b);
+        // Rounded like the sums of expert_down_gemm.
+        float a = fma(dot8(dw[0], dw[1], f16vec4(pc.x.v[at]), f16vec4(pc.x.v[at + 1u])), ds[0], 0.0);
+        float sum = subgroupAdd(fma(dot8(dw[2], dw[3], f16vec4(pc.x.v[at + 64u]), f16vec4(pc.x.v[at + 65u])), ds[1], a));
         if (lane == 0u) pc.y.v[pair * 2048u + row] = sum;
     }
 }

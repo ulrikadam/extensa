@@ -7,7 +7,6 @@
 layout(local_size_x = 32) in;
 layout(push_constant) uniform Push { Vec2s x; F32s y; U32s w; uint pairs, batch; } pc;
 
-const uint ROWS = 8u, TOKENS = 8u;
 #include "gemm_common.glsl"
 
 void main() {

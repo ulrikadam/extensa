@@ -12,7 +12,6 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Pa
 };
 layout(push_constant) uniform Push { Vec2s x; F32s y; Packed q6; uint batch; } pc;
 
-const uint ROWS = 8u, TOKENS = 8u;
 #include "gemm_common.glsl"
 
 void main() {

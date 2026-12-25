@@ -13,7 +13,6 @@ layout(push_constant) uniform Push { Vec4s x; F32s y; Plan plan; } pc;
 
 // The arithmetic of expert_up for 4 rows of gate_proj and up_proj and 8 tokens
 // per subgroup. Rows 0..3 of the block are gate_proj, rows 4..7 up_proj.
-const uint ROWS = 8u, TOKENS = 8u;
 #include "gemm_common.glsl"
 
 void main() {

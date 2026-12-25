@@ -7,7 +7,9 @@ layout(local_size_x = 32) in;
 
 layout(push_constant) uniform Push {
     Vec4s norm, conv, gated, history, residual;
-    uint batch, flags;  // bit 0 starts from an empty history
+    // Bit 0 starts from an empty history. Bit 1 leaves the history as it is, and
+    // bit 2 then moves it past the first tokens of that dispatch.
+    uint batch, flags;
 } pc;
 
 // Causal four-tap convolution with dilation 3, then the PLE residual write.
@@ -21,9 +23,10 @@ void main() {
         vec4 x = pc.norm.v[t * 2048u + c];
         vec4 a;
         for (int j = 0; j < 4; ++j) a[j] = dot(vec4(h[0][j], h[3][j], h[6][j], x[j]), w[j]);
-        pc.residual.v[t * 2048u + c] += pc.gated.v[t * 2048u + c] + a / (1.0 + exp(-a));
+        if ((pc.flags & 4u) == 0u) pc.residual.v[t * 2048u + c] += pc.gated.v[t * 2048u + c] + a / (1.0 + exp(-a));
         for (uint i = 0; i < 8; ++i) h[i] = h[i + 1u];
         h[8] = x;
     }
+    if ((pc.flags & 2u) != 0u) return;
     for (uint i = 0; i < 9; ++i) pc.history.v[i * 2048u + c] = h[i];
 }

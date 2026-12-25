@@ -14,6 +14,8 @@ bool test_vulkan_index(extensa::ops::VkIgpuNvfp4& gpu, const char* model_dir, ui
 bool test_vulkan_cache(extensa::ops::VkIgpuNvfp4& gpu, const char* model_dir = nullptr, uint32_t slots = 512);
 bool test_vulkan_sampling();  // CPU only
 // Full model on a file of whitespace-separated token IDs, then `generate` greedy tokens.
+bool test_vulkan_draft(extensa::ops::VkIgpuNvfp4& gpu, const char* model_dir, const char* drafter_dir, const char* token_file,
+                       uint32_t slots, uint32_t generate);
 bool test_vulkan_model(extensa::ops::VkIgpuNvfp4& gpu, const char* model_dir, const char* token_file, uint32_t slots,
                        uint32_t generate);
 // Pack on the GPU, then decode the blocks with the scalar reader.

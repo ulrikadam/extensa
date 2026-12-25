@@ -173,8 +173,9 @@ public:
         state_.assign(qsa_ ? 0 : size_t(S::kGdnValDim) * S::kGdnHeadDim, 0.0);
     }
 
-    // The GPU rounds its recurrent state to FP16 at the end of each window.
-    void end_window() { for (auto& v : state_) v = round_half(v); }
+    // The GPU rounds its recurrent state to FP16 at the end of each window, and
+    // after each token of a short one, to give the results of single tokens.
+    void round_state() { for (auto& v : state_) v = round_half(v); }
 
     bool step(Doubles& residual, const float* ple, Step& s, std::string& err) {
         if (layer_ == S::kPleLayerIndex) ple_block(residual, ple);
@@ -538,8 +539,8 @@ bool compare(Engine& engine, Reference& ref, uint32_t layer, std::span<const flo
                                      relative(row(trace.mlp_mixed, H), s.mlp_mixed),
                                      relative(row(trace.moe_out, H), s.moe_out), relative(row(x, R), residual)};
             for (size_t i = 0; i < worst.size(); ++i) worst[i] = std::max(worst[i], errors[i]);
+            if (n <= Engine::kDraftBlock || t + 1 == n) ref.round_state();
         }
-        ref.end_window();
     }
     std::printf("Layer %u tokens=%u window=%u top8_ids=exact weight_max_abs=%.3g max_token_L2: attn_in=%.3g "
                 "attn_out=%.3g mlp_in=%.3g moe_out=%.3g residual=%.3g int8_ties=%u\n", layer, tokens, window, weight_error,
@@ -549,6 +550,33 @@ bool compare(Engine& engine, Reference& ref, uint32_t layer, std::span<const flo
     const double slack = ref.near_ties ? 10 : 1;
     return weight_error < 1e-5 * slack && worst[0] < 1e-6 && worst[1] < (ref.near_ties ? 1e-3 : 1e-4) &&
            worst[2] < 1e-4 * slack && worst[3] < 3e-3 && worst[4] < 1e-3;
+}
+
+// Every short window must give the bits of single tokens, whichever kernels it uses.
+bool check_short_windows(Engine& engine, uint32_t first, uint32_t count) {
+    constexpr uint32_t n = 40;
+    const Inputs text(n, 7171);
+    const bool has_ple = first <= S::kPleLayerIndex && first + count > S::kPleLayerIndex;
+    std::vector<float> single;
+    for (uint32_t window = 1; window <= Engine::kDraftBlock; ++window) {
+        std::vector<float> x = text.residual;
+        std::string err;
+        for (uint32_t t = 0; t < n; t += window) {
+            const uint32_t k = std::min(window, n - t);
+            if (!engine.forward(first, count, t, std::span(x).subspan(size_t(t) * R, size_t(k) * R),
+                                std::span(text.ple).subspan(size_t(t) * H, has_ple ? size_t(k) * H : 0), err)) {
+                std::fprintf(stderr, "Window of %u tokens failed: %s\n", window, err.c_str());
+                return false;
+            }
+        }
+        if (window == 1) single = x;
+        if (x != single) {
+            std::fprintf(stderr, "Windows of %u tokens and of one differ\n", window);
+            return false;
+        }
+    }
+    std::printf("Layers %u-%u windows of 1 to %u tokens bit-exact PASS\n", first, first + count - 1, Engine::kDraftBlock);
+    return true;
 }
 
 bool load_experts(Engine& engine, uint32_t layer, const Engine::Reader& read, uint32_t first, std::string& err) {
@@ -647,7 +675,7 @@ bool check_synthetic(Vulkan& gpu) {
             return fail("Promoting experts failed");
     if (!chain(resident, resident_submissions) || resident_submissions != 1) return fail("Resident chain failed");
     if (streamed != split || resident != split) return fail("Chained, split and streamed layers differ");
-    if (!check_windows(engine, 1, 3)) return false;
+    if (!check_windows(engine, 1, 3) || !check_short_windows(engine, 1, 3)) return false;
     std::printf("Layers 1-3 chained=split=streamed bit-exact, submissions resident=1 streamed=%u, VRAM %.0f MiB PASS\n",
                 streamed_submissions, double(engine.vram_bytes()) / (1 << 20));
 

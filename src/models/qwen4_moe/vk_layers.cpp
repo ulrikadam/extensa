@@ -27,7 +27,7 @@ namespace {
 using S = Qwen4A3BShape;
 using Gpu = ops::VkIgpuNvfp4;
 constexpr uint32_t B = VkLayers::kMaxBatch, W = VkLayers::kMaxWindow, H = S::kHiddenSize, R = S::kHcStreamDim;
-constexpr uint32_t kGemmRows = 8, kQ6Tokens = 8, kBf16Tokens = 8, kExpertTokens = 8;  // outputs of one workgroup, as in gemm_*.comp
+constexpr uint32_t kGemmRows = 8, kGemmTokens = 8;       // outputs of one workgroup, as in gemm_*.comp
 constexpr uint32_t kExpertBatch = 512;                   // tokens per pass of the routed experts, as in moe_plan.comp
 constexpr uint32_t kLogitRows = 16;                      // tokens per pass of the output head
 constexpr uint32_t kHeadTile = 8192;                     // lm_head rows per Q6 matrix
@@ -35,6 +35,7 @@ constexpr uint32_t kStagingSlots = 64;                   // experts copied by on
 constexpr uint32_t kStreamTokens = kStagingSlots / S::kTopK;  // longest window that runs as one stream
 constexpr uint32_t kRamPoolSlots = 512;                 // experts per host memory buffer
 constexpr uint32_t kUnrouted = 0xdead0000u;              // expert ID that the router never returns
+constexpr uint32_t kDraftRing = 4096, kDraftWindow = 2048;  // positions kept and attended by the drafter, as in df_common.glsl
 constexpr double kCacheDecayLog2 = 0.05889368905356862;  // -log2(0.96) per token, as in the CUDA engine
 constexpr uint32_t kCacheDecayTokens = 16;               // most tokens of decay per window
 constexpr size_t kPoolBytes = 256ull << 20, kUploadBytes = W * (R + H) * sizeof(float);
@@ -63,7 +64,7 @@ constexpr uint32_t kRouteWords = sizeof(VkLayers::Route) / sizeof(float);
 enum Pipe : uint32_t {
     kBf16, kRouter, kQ6, kRms, kQsaPrep, kQsaDecode, kGdnPrep, kGdnRecurrent, kGdnOutput, kExpertUp, kExpertDown,
     kSilu, kMix, kResidual, kSwiglu, kPlan, kShared, kPleGate, kPleConv, kQsaIndex, kQsaScore, kQsaSelect,
-    kGemmQ6, kGemmBf16, kExpertUpGemm, kExpertDownGemm, kExpertCopy, kPipes
+    kGemmQ6, kGemmQ6Small, kGemmBf16, kExpertUpGemm, kExpertDownGemm, kExpertCopy, kDfConv, kDfPrep, kDfAttention, kPipes
 };
 
 // Push constants. Buffer addresses first, matching the VK_LAYER blocks.
@@ -81,18 +82,24 @@ struct QsaPush {
     uint64_t index_qk, index_q, index_k, index_tail, scores, selected;
     uint32_t position;
     float eps;
-    uint32_t batch, stride;
+    uint32_t batch, stride, keep_tail, pad;
 };
 struct PlanPush { uint64_t routes, table, plan; uint32_t batch, up_groups, down_groups, pad; };
+struct DfConvPush { uint64_t x, dyn, base, y; uint32_t side, add; };
+struct DfPush {
+    uint64_t params, q, kv, rotated, ring, result;
+    uint32_t position, from, first_head;
+    float eps;
+};
 struct ConvPush { uint64_t norm, conv, gated, history, residual; uint32_t batch, flags; };
 template <size_t N> using Addrs = std::array<uint64_t, N>;
 constexpr uint32_t kPushBytes = 128;
 
 // What expert_copy moves for one layer of a stream, written by the host while
-// the GPU waits. Each layer first saves evicted experts, then loads others.
+// the GPU waits: experts to load, and evicted experts to save.
 struct CopyList {
     std::array<uint32_t, 4> groups{};  // indirect dispatch size
-    struct { uint64_t from, to; } experts[kStagingSlots]{};
+    struct { uint64_t from, to; } experts[2 * kStagingSlots]{};
 };
 struct CopyPush { uint64_t list; uint32_t vectors, pad; };
 constexpr uint32_t kCopyGroup = 128;  // vectors moved by one workgroup, as in expert_copy.comp
@@ -128,6 +135,7 @@ struct Layer {
     HcRegions attn_hc, mlp_hc;
     Region qkv, z, out, in_a, in_b, params;  // attention. QSA uses qkv, in_a, in_b, out for Q, K, V, O.
     Region index;                            // projection to the QSA index queries and key
+    Region kept_qkv, kept_prepared, kept_factors;  // with a drafter, inputs that commit a provisional window. QSA uses kept_qkv for the index.
     Region state, history;                   // GDN recurrence and convolution. QSA keeps pending index keys in history.
     std::vector<Region> kv;                  // QSA, one per bank: KV rows, then normalized index keys
     Region router, gate, up, down, scalar;
@@ -137,6 +145,21 @@ struct Layer {
     std::vector<ExpertFile> files;  // empty, or one entry per expert
     uint32_t residents{0};
     uint32_t len{0};
+};
+
+// The DFlash2 drafter. Its norms have plain gains, without the offset of one.
+struct Drafter {
+    struct Layer {
+        Region q, kv, o, gate, up, down;
+        Region conv[2], base[2], norm[2];  // for attention, then for the MLP
+        Region params, ring, tap_kv;
+    };
+    bool loaded{false};
+    std::array<Layer, VkLayers::kDraftLayers> layers;
+    Region fc, tap_norm, norm, select;
+    Region taps;  // [token, tap, H] of one window
+    Region context, xn, x, dyn, y, q, kv, rotated, gate, up, hidden, features;
+    uint32_t from{0}, to{0}, bank{0};  // positions in the rings, and the bank that holds the same sequence
 };
 
 }  // namespace
@@ -155,7 +178,9 @@ struct VkLayers::Impl {
 
     // Expert cache. Host writes to the address table happen only while no
     // submission is in flight, or while a stream waits for the host.
-    std::vector<CacheSlot> cache;
+    std::vector<CacheSlot> cache;   // kStagingSlots more than `cache_limit`, so that loads never wait for saves
+    std::vector<uint32_t> cache_free, cache_freed;  // slots free now, and free once the moves being planned are done
+    uint32_t cached{0}, cache_limit{0};             // experts in `cache`
     std::vector<int32_t> slot_of;   // per expert, -1 when not cached
     std::vector<double> score;      // log2 of the decayed use count, comparable across time
     std::vector<uint64_t> seen;     // last window that looked the expert up
@@ -175,7 +200,7 @@ struct VkLayers::Impl {
     std::vector<int32_t> ram_of;                // expert -> index in `ram`, or -1
     std::vector<uint32_t> ram_free, ram_freed;  // free now, and free once the moves being planned are done
     struct Move { Region from, to; };
-    std::vector<Move> saves, loads;
+    std::vector<Move> moves;
     VkPipelineLayout layout{0};
     std::array<VkPipeline, kPipes> pipes{};
     VkCommandPool cpool{0};
@@ -209,6 +234,8 @@ struct VkLayers::Impl {
 
     std::array<Layer, S::kNumLayers> layers{};
     HcRegions final_hc;  // no inject
+    Drafter drafter;
+    struct { uint32_t pos{0}, tokens{0}, kept{0}; } provisional;  // last provisional window. `kept` tokens wait for a commit.
     std::vector<Region> head;
     Region head_logits;
 
@@ -443,6 +470,8 @@ struct VkLayers::Impl {
                          blocks * S::kIdxHeadDim * sizeof(float));
             }
         }
+        if (to_snapshot) record_keep();
+        else provisional = {};
         const auto live = state_regions();
         for (size_t i = 0; i < live.size(); ++i) {
             const Region &src = to_snapshot ? live[i] : s.parts[i], &dst = to_snapshot ? s.parts[i] : live[i];
@@ -471,17 +500,23 @@ struct VkLayers::Impl {
     // A few tokens go one by one, more in groups that read the weights once.
     void bf16(const Region& w, const Region& x, const Region& y, uint32_t rows, uint32_t cols, uint32_t n) {
         const Bf16Push push{x.addr, y.addr, w.addr, cols / 2, n};
-        if (n >= kBf16Tokens / 2 && rows % kGemmRows == 0)
-            run(kGemmBf16, push, rows / kGemmRows, (n + kBf16Tokens - 1) / kBf16Tokens);
+        if (n >= kGemmTokens / 2 && rows % kGemmRows == 0)
+            run(kGemmBf16, push, rows / kGemmRows, (n + kGemmTokens - 1) / kGemmTokens);
         else run(kBf16, push, rows, n);
     }
     void q6(const Region& w, const Region& x, const Region& y, uint32_t rows, uint32_t n) {
         const Q6Push push{x.addr, y.addr, w.addr, n, 0};
-        if (n >= kQ6Tokens / 2) run(kGemmQ6, push, rows / kGemmRows, (n + kQ6Tokens - 1) / kQ6Tokens);
+        if (n > kGemmTokens) run(kGemmQ6, push, rows / kGemmRows, (n + kGemmTokens - 1) / kGemmTokens);
+        else if (n >= kGemmTokens / 2) run(kGemmQ6Small, push, rows / kGemmRows, (n + kGemmTokens / 2 - 1) / (kGemmTokens / 2));
         else run(kQ6, push, rows, n);
     }
     void rms(const Region& gain, const Region& x, const Region& y, uint32_t n) {
         run(kRms, RmsPush{x.addr, y.addr, gain.addr, eps, 0}, S::kHcCount, n);
+    }
+    void copy_rows(const Region& src, uint64_t src_stride, const Region& dst, uint64_t dst_stride, uint64_t bytes, uint32_t n) {
+        std::array<VkBufferCopy, B> rows;
+        for (uint32_t t = 0; t < n; ++t) rows[t] = {src.offset + t * src_stride, dst.offset + t * dst_stride, bytes};
+        vkCmdCopyBuffer(cmd, src.buf, dst.buf, n, rows.data());
     }
     void copy(VkBuffer src, uint64_t src_off, VkBuffer dst, uint64_t dst_off, uint64_t bytes) {
         const VkBufferCopy c{src_off, dst_off, bytes};
@@ -509,15 +544,26 @@ struct VkLayers::Impl {
 
     bool pack_q6(Region& out, std::span<const uint16_t> w, const std::string& name, uint32_t rows, uint32_t cols,
                  std::string& err) {
-        if (!gpu->upload_bf16(w, rows, cols) || !gpu->quantize_q6()) {
-            err = "Q6 packing failed for " + name;
-            return false;
+        // A header, then the blocks and the scale of each row.
+        constexpr uint64_t header = 32;
+        const uint64_t blocks = w.size() / 1024 * 800;
+        if (!alloc(out, header + blocks + rows * sizeof(float), err)) return false;
+        const uint32_t tile = ops::VkIgpuNvfp4::q6_tile_rows(cols);
+        for (uint32_t at = 0, n; at < rows; at += n) {
+            n = std::min(tile, rows - at);
+            if (!gpu->upload_bf16(w.subspan(size_t(at) * cols, size_t(n) * cols), n, cols) || !gpu->quantize_q6()) {
+                err = "Q6 packing failed for " + name;
+                return false;
+            }
+            const uint64_t part = blocks / rows * n;
+            if (!begin(err)) return false;
+            barrier();
+            copy(ctx.packed_q6, 0, out.buf, out.offset, header);
+            copy(ctx.packed_q6, header, out.buf, out.offset + header + blocks / rows * at, part);
+            copy(ctx.packed_q6, header + part, out.buf, out.offset + header + blocks + at * sizeof(float), n * sizeof(float));
+            if (!flush(err)) return false;
         }
-        const uint64_t bytes = 32 + w.size() / 1024 * 800 + rows * sizeof(float);
-        if (!alloc(out, bytes, err) || !begin(err)) return false;
-        barrier();
-        copy(ctx.packed_q6, 0, out.buf, out.offset, bytes);
-        return flush(err);
+        return true;
     }
 
     bool store_bf16(Region& out, const Reader& read, const std::string& name, uint32_t rows, uint32_t cols,
@@ -561,7 +607,7 @@ struct VkLayers::Impl {
         barrier();
     }
 
-    void record_ple(const Layer& l, uint32_t pos, uint32_t t, uint32_t n) {
+    void record_ple(const Layer& l, uint32_t pos, uint32_t t, uint32_t n, bool commit) {
         const Region in = ple.from(t, H), res = residual.from(t, R);
         q6(l.ple_key, in, ple_raw, R, n);
         q6(l.ple_value, in, ple_value, H, n);
@@ -574,22 +620,20 @@ struct VkLayers::Impl {
         rms(l.ple_norm_conv, ple_gated, ple_norm, n);
         barrier();
         run(kPleConv, ConvPush{ple_norm.addr, l.ple_conv.addr, ple_gated.addr, l.ple_history.addr, res.addr,
-                               n, pos == 0 ? 1u : 0u}, R / 128);
+                               n, (pos == 0 ? 1u : 0u) | (commit ? 0u : 2u)}, R / 128);
         barrier();
     }
 
-    void record_attention(const Layer& l, bool is_qsa, uint32_t pos, uint32_t t, uint32_t n) {
+    void record_attention(const Layer& l, bool is_qsa, uint32_t pos, uint32_t t, uint32_t n, bool commit) {
         const Region in = mixed.from(t, H);
+        const Region& index_in = commit ? index_qk : l.kept_qkv;
         if (is_qsa) {
             q6(l.qkv, in, qkv, S::kQsaQProjOut, n);
             q6(l.in_a, in, alpha, S::kQsaKvDim, n);
             q6(l.in_b, in, beta, S::kQsaKvDim, n);
-            q6(l.index, in, index_qk, S::kIdxProjOut, n);
+            q6(l.index, in, index_in, S::kIdxProjOut, n);
             barrier();
-            const uint64_t cache_addr = l.kv[bank].addr;
-            const QsaPush push{l.params.addr, qkv.addr, alpha.addr, beta.addr, attn.addr, prepared.addr, cache_addr,
-                               index_qk.addr, index_q.addr, cache_addr + index_offset(), l.history.addr, scores.addr,
-                               selected.addr, pos, eps, n, context / S::kIdxCompressRatio};
+            const QsaPush push = qsa_push(l, index_in, pos, n, commit);
             const bool sparse = pos + n > S::kIdxBudget;
             run(kQsaPrep, push, S::kQsaQHeads + 2 * S::kQsaKvHeads, n);
             run(kQsaIndex, push, 1 + (sparse ? n * S::kIdxQHeads : 0));
@@ -604,13 +648,15 @@ struct VkLayers::Impl {
             barrier();
             q6(l.out, attn, block, H, n);
         } else {
-            q6(l.qkv, in, qkv, S::kGdnQkvDim, n);
+            const Region &raw = commit ? qkv : l.kept_qkv, &ready = commit ? prepared : l.kept_prepared, &f = commit ? factors : l.kept_factors;
+            q6(l.qkv, in, raw, S::kGdnQkvDim, n);
             q6(l.z, in, z, S::kGdnValDim, n);
             bf16(l.in_a, in, alpha, S::kGdnValHeads, H, n);
             bf16(l.in_b, in, beta, S::kGdnValHeads, H, n);
             barrier();
-            const GdnPush push{l.params.addr, qkv.addr, z.addr, alpha.addr, beta.addr, attn.addr, l.history.addr,
-                               l.state.addr, prepared.addr, factors.addr, n, (pos == 0 ? 1u : 0u) | 2u, eps, 0};
+            const uint32_t flags = (pos == 0 ? 1u : 0u) | (commit ? 2u : 0u) | (n <= kStreamTokens ? 4u : 0u);
+            const GdnPush push{l.params.addr, raw.addr, z.addr, alpha.addr, beta.addr, attn.addr, l.history.addr,
+                               l.state.addr, ready.addr, f.addr, n, flags, eps, 0};
             run(kGdnPrep, push, S::kGdnQkvDim / S::kGdnHeadDim);
             barrier();
             run(kGdnRecurrent, push, S::kGdnValDim);
@@ -620,6 +666,113 @@ struct VkLayers::Impl {
             q6(l.out, attn, block, H, n);
         }
         barrier();
+    }
+
+    QsaPush qsa_push(const Layer& l, const Region& index_in, uint32_t pos, uint32_t n, bool commit) const {
+        const uint64_t cache_addr = l.kv[bank].addr;
+        return {l.params.addr, qkv.addr, alpha.addr, beta.addr, attn.addr, prepared.addr, cache_addr,
+                index_in.addr, index_q.addr, cache_addr + index_offset(), l.history.addr, scores.addr,
+                selected.addr, pos, eps, n, context / S::kIdxCompressRatio, commit ? 0u : 1u, 0};
+    }
+
+    // Move every state past the kept tokens of the last provisional window.
+    void record_keep() {
+        const auto [pos, tokens, n] = provisional;
+        provisional = {};
+        if (!n) return;
+        for (const auto& l : layers) {
+            if (l.state.buf) {
+                const GdnPush push{l.params.addr, l.kept_qkv.addr, 0, 0, 0, 0, l.history.addr,
+                                   l.state.addr, l.kept_prepared.addr, l.kept_factors.addr, n, 2u | 4u | 8u, eps, 0};
+                run(kGdnPrep, push, S::kGdnQkvDim / S::kGdnHeadDim);
+                run(kGdnRecurrent, push, S::kGdnValDim);
+            } else {
+                run(kQsaIndex, qsa_push(l, l.kept_qkv, pos, n, true), 1);
+            }
+            if (l.ple_history.buf)
+                run(kPleConv, ConvPush{ple_norm.addr, l.ple_conv.addr, 0, l.ple_history.addr, 0, n, 4u}, R / 128);
+        }
+        record_taps(pos, 0, n);
+        barrier();
+    }
+
+    // ---- DFlash2 drafter ----
+
+    // Extend the rings with the activations of tokens [t, t + n) of a window,
+    // which are at position `pos` and after.
+    void record_taps(uint32_t pos, uint32_t t, uint32_t n) {
+        auto& d = drafter;
+        if (pos != d.to || bank != d.bank) d.from = pos;
+        d.to = pos + n;
+        d.bank = bank;
+        for (const uint32_t end = t + n; t < end; t += B, pos += B) {
+            const uint32_t k = std::min(B, end - t);
+            q6(d.fc, d.taps.from(t, uint32_t(kDraftTaps.size()) * H), d.context, H, k);
+            barrier();
+            run(kRms, RmsPush{d.context.addr, d.xn.addr, d.tap_norm.addr, eps, 0}, 1, k);
+            barrier();
+            for (auto& l : d.layers) q6(l.kv, d.xn, l.tap_kv, 512, k);
+            barrier();
+            for (auto& l : d.layers) run(kDfPrep, DfPush{l.params.addr, 0, l.tap_kv.addr, 0, l.ring.addr, 0, pos, 0, 16, eps}, 2, k);
+            barrier();
+        }
+    }
+
+    // A block of `n` tokens through the drafter. Leaves the output of rows 1 and up in xn.
+    void record_draft(uint32_t pos, uint32_t n) {
+        constexpr uint32_t ff = 6144;
+        auto& d = drafter;
+        const auto conv = [&](const Region& x, const Region& base, const Region& y, uint32_t side) {
+            const uint64_t taps = side * uint64_t(2 * H) * sizeof(float);
+            run(kDfConv, DfConvPush{x.addr, d.dyn.addr, base.addr + taps, y.addr, side * 256, side}, H / 128, n);
+        };
+        const uint32_t from = std::max(d.to == pos && d.bank == bank ? d.from : pos, pos + n - std::min(pos + n, kDraftRing));
+        for (uint32_t i = 0; i < kDraftLayers; ++i) {
+            const auto& l = d.layers[i];
+            for (uint32_t half = 0; half < 2; ++half) {
+                run(kRms, RmsPush{d.x.addr, d.xn.addr, l.norm[half].addr, eps, 0}, 1, n);
+                barrier();
+                q6(l.conv[half], d.xn, d.dyn, 512, n);
+                barrier();
+                conv(d.xn, l.base[half], d.y, 0);
+                barrier();
+                if (half) {
+                    q6(l.gate, d.y, d.gate, ff, n);
+                    q6(l.up, d.y, d.up, ff, n);
+                    barrier();
+                    run(kSwiglu, Addrs<3>{d.gate.addr, d.up.addr, d.hidden.addr}, 4, n * ff / 512);
+                    barrier();
+                    q6(l.down, d.hidden, d.y, H, n);
+                } else {
+                    q6(l.q, d.y, d.q, H, n);
+                    q6(l.kv, d.y, d.kv, 512, n);
+                    barrier();
+                    const DfPush push{l.params.addr, d.q.addr, d.kv.addr, d.rotated.addr, l.ring.addr, d.q.addr, pos, from, 0, eps};
+                    run(kDfPrep, push, 18, n);
+                    barrier();
+                    run(kDfAttention, push, 4, n);
+                    barrier();
+                    q6(l.o, d.q, d.y, H, n);
+                }
+                barrier();
+                conv(d.y, l.base[half], d.x, 1);
+                barrier();
+            }
+        }
+        run(kRms, RmsPush{d.x.addr, d.xn.addr, d.norm.addr, eps, 0}, 1, n);
+        barrier();
+    }
+
+    // [k, vocabulary] logits of consecutive rows, one tile of the head after another.
+    void record_logits(const Region& in, uint32_t k) {
+        Region out = head_logits;
+        for (uint32_t at = 0; at < S::kVocabSize; at += kHeadTile) {
+            const uint32_t rows = std::min(kHeadTile, S::kVocabSize - at);
+            q6(head[at / kHeadTile], in, out, rows, k);
+            out.addr += uint64_t(rows) * k * sizeof(float);
+        }
+        barrier();
+        copy(head_logits.buf, head_logits.offset, head_readback.buf, 0, uint64_t(k) * S::kVocabSize * sizeof(float));
     }
 
     void record_router(const Layer& l, uint32_t t, uint32_t n) {
@@ -632,7 +785,7 @@ struct VkLayers::Impl {
     // Each distinct expert reads its weights once for its tokens among
     // [t, t + n). `routed` receives one row per (token, rank) pair.
     void record_experts(uint32_t layer, uint32_t t, uint32_t n) {
-        const bool gemm = n >= kExpertTokens / 2;
+        const bool gemm = n > kStreamTokens;  // enough tokens per expert
         const uint32_t up = S::kMoeInter / (gemm ? 16 : 4), down = H / (gemm ? 32 : 4);
         run(kPlan, PlanPush{routes.from(t, kRouteWords).addr, table_addr + uint64_t(layer) * S::kNumExperts * sizeof(uint64_t), plan.addr,
                             n, up, down, 0}, 1);
@@ -664,6 +817,8 @@ struct VkLayers::Impl {
     void uncache(uint32_t expert) {
         if (slot_of.empty() || slot_of[expert] < 0) return;
         cache[slot_of[expert]].expert = -1;
+        cache_free.push_back(uint32_t(slot_of[expert]));
+        --cached;
         slot_of[expert] = -1;
         *table_entry(expert) = 0;
     }
@@ -680,15 +835,13 @@ struct VkLayers::Impl {
         }
     }
 
-    // Free the slot of the least valuable expert that this window does not need.
-    // Equal scores differ by rounding noise, so the lower ID goes first.
-    // A free slot, or the slot of the least valuable expert, which is `evicted`.
-    CacheSlot& evict(int32_t& evicted) {
+    // The least valuable expert that this window does not need. Equal scores
+    // differ by rounding noise, so the lower ID goes first.
+    uint32_t find_victim() {
         CacheSlot* victim = nullptr;
         double lowest = 0;
         for (auto& s : cache) {
-            if (s.expert < 0) return s;
-            if (s.epoch == epoch) continue;
+            if (s.expert < 0 || s.epoch == epoch) continue;
             const double gap = score[s.expert] - lowest;
             if (!victim || gap < -1e-9 || (gap <= 1e-9 && s.expert < victim->expert)) {
                 lowest = score[s.expert];
@@ -696,9 +849,24 @@ struct VkLayers::Impl {
             }
         }
         EXTENSA_ASSERT_MSG(victim, "expert cache smaller than one window");
-        evicted = victim->expert;
-        uncache(uint32_t(victim->expert));
-        return *victim;
+        return uint32_t(victim->expert);
+    }
+
+    // Make room for one more expert. The next moves may write to the slot.
+    void evict() {
+        const uint32_t e = find_victim();
+        const Region from = cache[slot_of[e]].region;
+        uncache(e);
+        cache_freed.push_back(cache_free.back());
+        cache_free.pop_back();
+        RamSlot* s = ram.empty() ? nullptr : ram_slot_for(e);
+        if (!s) return;
+        s->expert = int32_t(e);
+        ram_of[e] = int32_t(s - ram.data());
+        // The slot may be that of an expert evicted a moment ago.
+        const auto same = std::ranges::find(moves, s->region.addr, [](const Move& m) { return m.to.addr; });
+        if (same != moves.end()) same->from = from;
+        else moves.push_back({from, s->region});
     }
 
     // Count the experts routed for `n` tokens, protect the cached ones from
@@ -788,10 +956,9 @@ struct VkLayers::Impl {
 
     // Give each of up to kStagingSlots experts a cache slot and its content.
     // What is not in the second level is read to the staging buffer, from
-    // `base_slot` on. The GPU must then run `saves` before `loads`.
+    // `base_slot` on. The GPU can then run `moves` in any order.
     bool plan_moves(std::span<const uint32_t> experts, uint32_t base_slot, std::string& err) {
-        saves.clear();
-        loads.clear();
+        moves.clear();
         std::array<uint32_t, kStagingSlots> absent;
         std::array<uint8_t*, kStagingSlots> to;
         uint32_t n = 0;
@@ -808,30 +975,26 @@ struct VkLayers::Impl {
                 absent[n] = e;
                 to[n++] = static_cast<uint8_t*>(staging.mapped) + at;
             }
-            loads.push_back({from, {}});
+            moves.push_back({from, {}});
         }
         if (n && !read_experts(std::span(absent).first(n), std::span(to).first(n), err)) return false;
         for (uint32_t i = 0; i < experts.size(); ++i) {
             const uint32_t e = experts[i];
-            int32_t evicted = -1;
-            CacheSlot& slot = evict(evicted);
-            if (RamSlot* s = evicted >= 0 && !ram.empty() ? ram_slot_for(uint32_t(evicted)) : nullptr) {
-                s->expert = evicted;
-                ram_of[evicted] = int32_t(s - ram.data());
-                // The slot may be that of an expert evicted a moment ago.
-                const auto same = std::ranges::find(saves, s->region.addr, [](const Move& m) { return m.to.addr; });
-                if (same != saves.end()) same->from = slot.region;
-                else saves.push_back({slot.region, s->region});
-            }
+            if (cached == cache_limit) evict();
+            slot_of[e] = int32_t(cache_free.back());
+            cache_free.pop_back();
+            ++cached;
+            CacheSlot& slot = cache[slot_of[e]];
             slot.expert = int32_t(e);
             slot.epoch = epoch;
-            slot_of[e] = int32_t(&slot - cache.data());
             *table_entry(e) = slot.region.addr;
-            loads[i].to = slot.region;
+            moves[i].to = slot.region;
         }
         // The slots just read may be written by the next moves, not by these.
         ram_free.insert(ram_free.end(), ram_freed.begin(), ram_freed.end());
         ram_freed.clear();
+        cache_free.insert(cache_free.end(), cache_freed.begin(), cache_freed.end());
+        cache_freed.clear();
         return true;
     }
 
@@ -845,11 +1008,8 @@ struct VkLayers::Impl {
             const uint32_t count = std::min(half, total - first), base_slot = first / half % 2 * half;
             if (first && !submit(err)) return false;
             if (!plan_moves(experts.subspan(first, count), base_slot, err) || !begin(err)) return false;
-            for (const auto* moves : {&saves, &loads}) {
-                if (moves->empty()) continue;
-                barrier();
-                for (const auto& [from, to] : *moves) copy(from.buf, from.offset, to.buf, to.offset, S::kExpertSlotBytes);
-            }
+            barrier();
+            for (const auto& [from, to] : moves) copy(from.buf, from.offset, to.buf, to.offset, S::kExpertSlotBytes);
         }
         return true;
     }
@@ -861,7 +1021,7 @@ struct VkLayers::Impl {
     // avoids a round trip per layer, which costs more than the layer itself.
 
     Route* stream_routes(uint32_t layer) const { return static_cast<Route*>(readback.mapped) + layer * kStreamTokens; }
-    CopyList* copy_lists(uint32_t layer) const { return static_cast<CopyList*>(copies.mapped) + 2 * layer; }
+    CopyList& copy_list(uint32_t layer) const { return static_cast<CopyList*>(copies.mapped)[layer]; }
 
     void record_stream_routes(uint32_t layer, uint32_t n) {
         copy(routes.buf, routes.offset, readback.buf, layer * kStreamTokens * sizeof(Route), n * sizeof(Route));
@@ -873,11 +1033,9 @@ struct VkLayers::Impl {
     void record_stream_moves(uint32_t layer) {
         const VkMemoryBarrier in{46, nullptr, kHostWrite, kShaderRead | kIndirectRead};
         vkCmdPipelineBarrier(cmd, kHost, kCompute | kIndirect, 0, 1, &in, 0, nullptr, 0, nullptr);
-        for (uint32_t k = 0; k < 2; ++k) {
-            const uint64_t at = (2 * layer + k) * sizeof(CopyList);
-            run_indirect(kExpertCopy, CopyPush{copies_addr + at, uint32_t(S::kExpertSlotBytes / 16), 0}, {copies.buf, at, 0, 0}, 0);
-            barrier();
-        }
+        const uint64_t at = layer * sizeof(CopyList);
+        run_indirect(kExpertCopy, CopyPush{copies_addr + at, uint32_t(S::kExpertSlotBytes / 16), 0}, {copies.buf, at, 0, 0}, 0);
+        barrier();
     }
 
     // Wait until the GPU has written the routes of one layer.
@@ -927,13 +1085,12 @@ struct VkLayers::Impl {
             if (!find_missing(i, stream_routes(i), n, missing, misses, err) || !plan_moves(std::span(missing).first(misses), 0, err)) {
                 for (uint32_t e = i * S::kNumExperts; e < (first + count) * S::kNumExperts; ++e)
                     if (uint64_t& entry = *table_entry(e); !entry) entry = cache[0].region.addr;
-                for (uint32_t k = 2 * i; k < 2 * (first + count); ++k) fill(copy_lists(0)[k], {});
+                for (uint32_t k = i; k < first + count; ++k) fill(copy_list(k), {});
                 std::string ignored;
                 signal(end, ignored);
                 return false;
             }
-            fill(copy_lists(i)[0], saves);
-            fill(copy_lists(i)[1], loads);
+            fill(copy_list(i), moves);
             if (!signal(++value, err)) return false;
         }
         return true;
@@ -1030,9 +1187,10 @@ bool VkLayers::init(Gpu& gpu, std::string& err, float eps, double rope_theta, ui
         !pipeline(kShared, vk_spv::kSpvMoeShared) || !pipeline(kPleGate, vk_spv::kSpvPleGate) ||
         !pipeline(kPleConv, vk_spv::kSpvPleConv) || !pipeline(kQsaIndex, vk_spv::kSpvQsaIndex) ||
         !pipeline(kQsaScore, vk_spv::kSpvQsaScore) || !pipeline(kQsaSelect, vk_spv::kSpvQsaSelect) ||
-        !pipeline(kGemmQ6, vk_spv::kSpvGemmQ6) || !pipeline(kGemmBf16, vk_spv::kSpvGemmBf16) ||
+        !pipeline(kGemmQ6, vk_spv::kSpvGemmQ6) || !pipeline(kGemmQ6Small, vk_spv::kSpvGemmQ6Small) || !pipeline(kGemmBf16, vk_spv::kSpvGemmBf16) ||
         !pipeline(kExpertUpGemm, vk_spv::kSpvExpertUpGemm) || !pipeline(kExpertDownGemm, vk_spv::kSpvExpertDownGemm) ||
-        !pipeline(kExpertCopy, vk_spv::kSpvExpertCopy)) return fail("Vulkan layer pipeline creation failed");
+        !pipeline(kExpertCopy, vk_spv::kSpvExpertCopy) || !pipeline(kDfConv, vk_spv::kSpvDfConv) ||
+        !pipeline(kDfPrep, vk_spv::kSpvDfPrep) || !pipeline(kDfAttention, vk_spv::kSpvDfAttention)) return fail("Vulkan layer pipeline creation failed");
 
     const VkCommandPoolCreateInfo cp{39, nullptr, 0x2u, m.ctx.queue_family};  // resettable buffers
     if (m.vkCreateCommandPool(m.ctx.device, &cp, nullptr, &m.cpool) != 0) return fail("Vulkan command pool failed");
@@ -1049,7 +1207,7 @@ bool VkLayers::init(Gpu& gpu, std::string& err, float eps, double rope_theta, ui
     const size_t readback_bytes = W * (sizeof(Route) + R * sizeof(float)) + B * (4 * H + kIndexBlocks) * sizeof(float);
     if (!m.make_buffer(m.upload, kUploadBytes, 0x6u, 0, 0x1u, nullptr) ||
         !m.make_buffer(m.readback, readback_bytes, 0x6u, 0x8u, 0x1u, nullptr) ||
-        !m.make_buffer(m.copies, 2 * S::kNumLayers * sizeof(CopyList), 0x6u, 0, 0x1u, &m.copies_addr) ||
+        !m.make_buffer(m.copies, S::kNumLayers * sizeof(CopyList), 0x6u, 0, 0x1u, &m.copies_addr) ||
         !m.make_buffer(m.table, table_bytes, 0x6u, 0, 0x1u, &m.table_addr))
         return fail("Vulkan staging allocation failed");
     std::memset(m.table.mapped, 0, table_bytes);
@@ -1144,6 +1302,11 @@ bool VkLayers::load_snapshot(uint32_t index, std::string& err) {
     const uint32_t from = s.bank;
     impl_->bank = impl_->choose_bank(from, s.len);
     if (!impl_->copy_snapshot(s, false, from, err)) return false;
+    auto& d = impl_->drafter;
+    d.from = std::max(d.from, d.to + kDraftBlock - std::min(d.to + kDraftBlock, kDraftRing));  // what later tokens overwrote
+    if (d.bank != from || d.to < s.len || d.from > s.len) d.from = s.len;
+    d.to = s.len;
+    d.bank = impl_->bank;
     for (auto& l : impl_->layers) l.len = s.len;
     s.bank = impl_->bank;  // the most recent copy outlives the other one
     return true;
@@ -1325,17 +1488,20 @@ bool VkLayers::init_expert_cache(uint32_t slots, std::string& err, uint32_t ram_
         err = "Vulkan staging allocation failed";
         return false;
     }
-    std::vector<CacheSlot> cache(slots);
+    std::vector<CacheSlot> cache(slots + kStagingSlots);
     for (auto& s : cache)
         if (!m.alloc(s.region, S::kExpertSlotBytes, err)) return false;
     m.cache = std::move(cache);
+    m.cache_limit = slots;
+    m.cache_free.resize(m.cache.size());
+    std::iota(m.cache_free.rbegin(), m.cache_free.rend(), 0u);
+    m.cache_freed.reserve(kStagingSlots);
     m.slot_of.assign(S::kTotalExperts, -1);
     m.score.assign(S::kTotalExperts, -INFINITY);
     m.seen.assign(S::kTotalExperts, 0);
     m.uses.assign(S::kTotalExperts, 0);
     m.reads.reserve(kStagingSlots * 6);
-    m.saves.reserve(kStagingSlots);
-    m.loads.reserve(kStagingSlots);
+    m.moves.reserve(2 * kStagingSlots);
     m.ram_of.assign(S::kTotalExperts, -1);
     // Host memory is a bonus, so take what the system gives.
     ram_slots = std::min(ram_slots, S::kTotalExperts - slots);
@@ -1394,7 +1560,7 @@ bool VkLayers::preload_experts(uint32_t& loaded, std::string& err) {
         return false;
     }
     auto& m = *impl_;
-    const size_t room = std::min<size_t>(std::ranges::count(m.cache, -1, &CacheSlot::expert), kStagingSlots);
+    const size_t room = std::min(m.cache_limit - m.cached, kStagingSlots);
     std::array<uint32_t, kStagingSlots> batch;
     uint32_t n = 0;
     while (n < room && m.next_expected < m.expected.size()) {
@@ -1491,7 +1657,7 @@ bool VkLayers::set_host_expert(uint32_t layer, uint32_t id, std::span<const uint
 }
 
 bool VkLayers::forward(uint32_t first, uint32_t count, uint32_t pos, std::span<float> x, std::span<const float> ple,
-                       std::string& err, Trace* trace, std::span<float> logits) {
+                       std::string& err, Trace* trace, std::span<float> logits, bool provisional) {
     const uint32_t n = x.size() / R <= W ? uint32_t(x.size() / R) : 0;
     if (!impl_ || !n || (trace && n > B) || x.size() % R || !count || first >= S::kNumLayers || count > S::kNumLayers - first) {
         err = "invalid layer range or token window";
@@ -1506,6 +1672,11 @@ bool VkLayers::forward(uint32_t first, uint32_t count, uint32_t pos, std::span<f
     const bool has_ple = first <= S::kPleLayerIndex && first + count > S::kPleLayerIndex;
     if (has_ple ? ple.size() != size_t(n) * H : !ple.empty()) {
         err = "PLE embeddings must match the window when layer 1 runs, and be empty otherwise";
+        return false;
+    }
+    const bool whole = !first && count == S::kNumLayers;
+    if (provisional ? !m.drafter.loaded || !whole || !pos || n > kDraftBlock || trace : m.provisional.kept && !whole) {
+        err = "a provisional window needs a drafter, a started sequence and all layers";
         return false;
     }
     for (uint32_t i = first; i < first + count; ++i) {
@@ -1534,6 +1705,7 @@ bool VkLayers::forward(uint32_t first, uint32_t count, uint32_t pos, std::span<f
         if (bank != m.bank)
             for (auto& l : m.layers) l.len = 0;
         m.bank = bank;
+        m.provisional = {};
     }
     for (uint32_t i = first; i < first + count; ++i) m.layers[i].len = 0;  // until every submission succeeds
     m.submissions = 0;
@@ -1563,6 +1735,7 @@ bool VkLayers::forward(uint32_t first, uint32_t count, uint32_t pos, std::span<f
     }
     if (!m.begin(err)) return false;
     m.barrier();  // the fence is enough, but the validation layers lose track of it after a stream
+    m.record_keep();
     m.copy(m.upload.buf, 0, m.residual.buf, m.residual.offset, x_bytes);
     if (has_ple) m.copy(m.upload.buf, x_bytes, m.ple.buf, m.ple.offset, h_bytes);
     m.barrier();
@@ -1575,10 +1748,16 @@ bool VkLayers::forward(uint32_t first, uint32_t count, uint32_t pos, std::span<f
         };
         for (uint32_t t = 0; t < n; t += B) {
             const uint32_t k = std::min(B, n - t);
-            if (i == S::kPleLayerIndex) m.record_ple(l, pos + t, t, k);
+            if (i == S::kPleLayerIndex) m.record_ple(l, pos + t, t, k, !provisional);
             m.record_hc_read(l.attn_hc, t, k);
             tap(m.mixed, 0);
-            m.record_attention(l, S::is_qsa_layer(i), pos + t, t, k);
+            if (const auto s = std::ranges::find(kDraftTaps, i); m.drafter.loaded && s != kDraftTaps.end()) {
+                constexpr uint64_t row = H * sizeof(float);
+                Region to = m.drafter.taps.from(t, uint32_t(kDraftTaps.size()) * H);
+                to.offset += uint64_t(s - kDraftTaps.begin()) * row;
+                m.copy_rows(m.mixed.from(t, H), row, to, kDraftTaps.size() * row, row, k);
+            }
+            m.record_attention(l, S::is_qsa_layer(i), pos + t, t, k, !provisional);
             tap(m.block, 1);
             m.record_hc_write(m.block, t, k);
             m.record_hc_read(l.mlp_hc, t, k);
@@ -1615,6 +1794,7 @@ bool VkLayers::forward(uint32_t first, uint32_t count, uint32_t pos, std::span<f
         }
     }
     m.copy(m.residual.buf, m.residual.offset, m.readback.buf, W * sizeof(Route), x_bytes);
+    if (m.drafter.loaded && whole && !provisional) m.record_taps(pos, 0, n);
     // The host serves a stream between its submission and its end.
     const auto finish = [&] {
         if (!m.submit(err, true, wait_for)) return false;
@@ -1632,16 +1812,9 @@ bool VkLayers::forward(uint32_t first, uint32_t count, uint32_t pos, std::span<f
         const uint32_t k = std::min(kLogitRows, n - t);
         if (t != first_row && !m.begin(err)) return false;
         m.record_hc_read(m.final_hc, t, k);
-        Region out = m.head_logits;
-        for (uint32_t at = 0; at < S::kVocabSize; at += kHeadTile) {
-            // Each tile writes [k, rows]. Rows go back in vocabulary order below.
-            const uint32_t rows = std::min(kHeadTile, S::kVocabSize - at);
-            m.q6(m.head[at / kHeadTile], m.mixed.from(t, H), out, rows, k);
-            out.addr += uint64_t(rows) * k * sizeof(float);
-        }
-        m.barrier();
-        m.copy(m.head_logits.buf, m.head_logits.offset, m.head_readback.buf, 0, uint64_t(k) * S::kVocabSize * sizeof(float));
+        m.record_logits(m.mixed.from(t, H), k);
         if (!finish()) return false;
+        // Each tile holds [k, rows]. Put them back in vocabulary order.
         const auto* src = static_cast<const float*>(m.head_readback.mapped);
         for (uint32_t at = 0; at < S::kVocabSize; at += kHeadTile) {
             const uint32_t rows = std::min(kHeadTile, S::kVocabSize - at);
@@ -1664,8 +1837,132 @@ bool VkLayers::forward(uint32_t first, uint32_t count, uint32_t pos, std::span<f
         trace->routes.resize(n);
         std::memcpy(trace->routes.data(), host, n * sizeof(Route));
     }
-    for (uint32_t i = first; i < first + count; ++i) m.layers[i].len = pos + n;
+    for (uint32_t i = first; i < first + count; ++i) m.layers[i].len = provisional ? pos : pos + n;
+    if (provisional) m.provisional = {pos, n, 0};
     guard.ok = true;
+    return true;
+}
+
+bool VkLayers::has_drafter() const { return impl_ && impl_->drafter.loaded; }
+
+bool VkLayers::load_drafter(const SafeTensorsArchive& archive, std::string& err) {
+    if (!impl_ || impl_->head.empty() || impl_->drafter.loaded || !impl_->snapshots.empty()) {
+        err = "the drafter needs the output head, and comes before the snapshots";
+        return false;
+    }
+    auto& m = *impl_;
+    auto& d = m.drafter;
+    const auto read = safetensors(archive);
+    constexpr uint32_t taps = uint32_t(kDraftTaps.size()), ff = 6144, heads = 512, dim = 128;
+    const auto gain = [&](Region& out, const std::string& name, uint32_t rows, uint32_t cols = 1) {
+        std::vector<float> g(size_t(rows) * cols);
+        return read(name, rows, cols, Kind::F32, g.data(), err) && m.store(out, g.data(), g.size() * sizeof(float), err);
+    };
+    const auto q6 = [&](Region& out, const std::string& name, uint32_t rows, uint32_t cols) {
+        return m.store_q6(out, read, name + ".weight", rows, cols, err);
+    };
+    if (!q6(d.fc, "fc", H, taps * H) || !gain(d.tap_norm, "hidden_norm.weight", H) || !gain(d.norm, "norm.weight", H) ||
+        !q6(d.select, "candidate_selector.hidden_projection", kDraftRank, H)) return false;
+    for (uint32_t i = 0; i < kDraftLayers; ++i) {
+        auto& l = d.layers[i];
+        const std::string p = "layers." + std::to_string(i) + ".", a = p + "self_attn.";
+        std::vector<uint16_t> kv(size_t(heads) * H);
+        if (!q6(l.q, a + "q_proj", H, H) || !q6(l.o, a + "o_proj", H, H) ||
+            !read(a + "k_proj.weight", heads / 2, H, Kind::Bf16, kv.data(), err) ||
+            !read(a + "v_proj.weight", heads / 2, H, Kind::Bf16, kv.data() + kv.size() / 2, err) ||
+            !m.pack_q6(l.kv, kv, a + "k_proj", heads, H, err) ||
+            !q6(l.gate, p + "mlp.gate_proj", ff, H) || !q6(l.up, p + "mlp.up_proj", ff, H) || !q6(l.down, p + "mlp.down_proj", H, ff) ||
+            !q6(l.conv[0], p + "attention_conv.kernel_projection", 512, H) || !q6(l.conv[1], p + "mlp_conv.kernel_projection", 512, H) ||
+            !gain(l.base[0], p + "attention_conv.base_kernel", 2, 2 * H) || !gain(l.base[1], p + "mlp_conv.base_kernel", 2, 2 * H) ||
+            !gain(l.norm[0], p + "input_layernorm.weight", H) || !gain(l.norm[1], p + "post_attention_layernorm.weight", H)) return false;
+        std::array<float, 4 * dim> params;
+        for (uint32_t j = 0; j < dim / 2; ++j) {  // as for the sparse attention layers
+            const auto fixed = uint64_t(std::ldexp(std::pow(m.theta, -2.0 * j / dim) / (2 * std::numbers::pi), 64));
+            params[j] = std::bit_cast<float>(uint32_t(fixed >> 32));
+            params[dim / 2 + j] = std::bit_cast<float>(uint32_t(fixed));
+        }
+        if (!read(a + "q_norm.weight", dim, 1, Kind::F32, params.data() + dim, err) ||
+            !read(a + "k_norm.weight", dim, 1, Kind::F32, params.data() + 2 * dim, err) ||
+            !m.store(l.params, params.data(), 3 * dim * sizeof(float), err) ||
+            !m.alloc(l.ring, uint64_t(kDraftRing) * heads * sizeof(uint16_t), err) ||
+            !m.alloc(l.tap_kv, uint64_t(B) * heads * sizeof(float), err)) return false;
+    }
+    const std::pair<Region*, uint64_t> scratch[] = {
+        {&d.taps, uint64_t(W) * taps * H}, {&d.context, B * H}, {&d.xn, B * H}, {&d.x, kDraftBlock * H}, {&d.dyn, kDraftBlock * 512},
+        {&d.y, kDraftBlock * H}, {&d.q, kDraftBlock * H}, {&d.kv, kDraftBlock * heads}, {&d.rotated, kDraftBlock * H},
+        {&d.gate, kDraftBlock * ff}, {&d.up, kDraftBlock * ff}, {&d.hidden, kDraftBlock * ff}, {&d.features, kDraftBlock * kDraftRank}};
+    for (const auto& [region, floats] : scratch)
+        if (!m.alloc(*region, floats * sizeof(float), err)) return false;
+    for (auto& l : m.layers) {
+        const uint64_t row = kDraftBlock * sizeof(float);
+        if (!m.alloc(l.kept_qkv, row * (l.state.buf ? S::kGdnQkvDim : S::kIdxProjOut), err)) return false;
+        if (l.state.buf && (!m.alloc(l.kept_prepared, row * S::kGdnQkvDim, err) || !m.alloc(l.kept_factors, row * 2 * S::kGdnValHeads, err))) return false;
+    }
+    d.loaded = true;
+    return true;
+}
+
+bool VkLayers::keep(uint32_t count, std::string& err) {
+    if (!impl_ || !count || count > impl_->provisional.tokens || impl_->provisional.kept) {
+        err = "no provisional window with that many tokens";
+        return false;
+    }
+    impl_->provisional.kept = count;
+    for (auto& l : impl_->layers) l.len += count;
+    return true;
+}
+
+bool VkLayers::draft(std::span<const float> x, std::span<DraftRow> out, std::string& err) {
+    const uint32_t pos = impl_ ? impl_->layers[0].len : 0;
+    const uint32_t rows = uint32_t(out.size());
+    if (!pos || !impl_->drafter.loaded || !rows || rows >= kDraftBlock || x.size() != size_t(rows + 1) * H) {
+        err = "a draft needs a drafter, a started sequence and at most one block of embeddings";
+        return false;
+    }
+    auto& m = *impl_;
+    auto& d = m.drafter;
+    const uint64_t logits_bytes = uint64_t(rows) * S::kVocabSize * sizeof(float);
+    if (!m.wait(err)) return false;
+    std::memcpy(m.upload.mapped, x.data(), x.size_bytes());
+    if (!m.begin(err)) return false;
+    m.barrier();
+    m.record_keep();
+    m.copy(m.upload.buf, 0, d.x.buf, d.x.offset, x.size_bytes());
+    m.barrier();
+    m.record_draft(pos, rows + 1);
+    const Region last = d.xn.from(1, H);
+    m.q6(d.select, last, d.features, kDraftRank, rows);
+    m.record_logits(last, rows);
+    m.copy(d.features.buf, d.features.offset, m.head_readback.buf, logits_bytes, rows * sizeof(DraftRow::features));
+    if (!m.flush(err)) return false;
+    const auto* src = static_cast<const float*>(m.head_readback.mapped);
+    for (uint32_t r = 0; r < rows; ++r) {
+        // Insertion into the short sorted list is rare after the first tiles.
+        auto& [ids, best, features] = out[r];
+        std::memcpy(features.data(), src + logits_bytes / sizeof(float) + r * features.size(), sizeof(features));
+        best.fill(-INFINITY);
+        ids.fill(0);
+        __m128 low = _mm_set1_ps(best.back());
+        for (uint32_t at = 0; at < S::kVocabSize; at += kHeadTile) {
+            const uint32_t count = std::min(kHeadTile, S::kVocabSize - at);
+            const float* v = src + uint64_t(at) * rows + uint64_t(r) * count;
+            for (uint32_t i = 0; i < count; i += 8) {
+                const __m128 a = _mm_cmpgt_ps(_mm_loadu_ps(v + i), low), b = _mm_cmpgt_ps(_mm_loadu_ps(v + i + 4), low);
+                for (uint32_t mask = uint32_t(_mm_movemask_ps(a) | _mm_movemask_ps(b) << 4); mask; mask &= mask - 1) {
+                    const uint32_t c = i + uint32_t(std::countr_zero(mask));
+                    if (!(v[c] > best.back())) continue;
+                    uint32_t k = kDraftTopK - 1;
+                    for (; k && best[k - 1] < v[c]; --k) {
+                        best[k] = best[k - 1];
+                        ids[k] = ids[k - 1];
+                    }
+                    best[k] = v[c];
+                    ids[k] = int32_t(at + c);
+                    low = _mm_set1_ps(best.back());
+                }
+            }
+        }
+    }
     return true;
 }
 

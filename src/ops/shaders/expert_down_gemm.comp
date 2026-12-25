@@ -12,7 +12,6 @@ layout(local_size_x = 128) in;
 layout(push_constant) uniform Push { Vec4s x; F32s y; Plan plan; } pc;
 
 // The arithmetic of expert_down for 8 rows and 8 tokens per subgroup.
-const uint ROWS = 8u, TOKENS = 8u;
 #include "gemm_common.glsl"
 
 void main() {

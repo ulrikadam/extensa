@@ -765,7 +765,7 @@ void VkIgpuNvfp4::release() {
 
 bool VkIgpuNvfp4::upload_bf16(std::span<const uint16_t> weights, uint32_t rows, uint32_t cols) {
     if (!ready_ || in_flight_ || !impl_->buf_matrix.mapped || !rows || !cols || (cols & 1u) ||
-        rows > kMaxWidth || cols > kMaxWidth || weights.size() != size_t(rows) * cols ||
+        rows > kMaxWidth || cols > kMaxPackedColumns || weights.size() != size_t(rows) * cols ||
         weights.size() > kMaxWeights) return false;
     auto* matrix = static_cast<uint32_t*>(impl_->buf_matrix.mapped);
     matrix[0] = cols / 2;
@@ -807,7 +807,7 @@ bool VkIgpuNvfp4::project_q6(std::span<const float> x, uint32_t batch, std::span
 bool VkIgpuNvfp4::project(std::span<const float> x, uint32_t batch, std::span<float> output,
                           std::span<Route> routes, bool q6) {
     if (!ready_ || in_flight_ || !impl_->rows || (q6 && !impl_->q6_ready) || !batch || batch > kMaxBatch ||
-        x.size() != size_t(batch) * impl_->cols ||
+        impl_->cols > kMaxWidth || x.size() != size_t(batch) * impl_->cols ||
         (!routes.empty() && (impl_->rows != Shape::kNumExperts || routes.size() != batch)) ||
         ((!output.empty() || routes.empty()) && output.size() != size_t(batch) * impl_->rows)) return false;
 

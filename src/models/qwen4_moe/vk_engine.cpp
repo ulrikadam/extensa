@@ -17,9 +17,9 @@ bool starts_with(std::span<const int32_t> tokens, std::span<const int32_t> prefi
 }
 }  // namespace
 
-bool VkEngine::init(ops::VkIgpuNvfp4& gpu, const std::string& model_dir, uint32_t expert_slots, uint32_t ram_slots,
-                    uint32_t context, std::string& err) {
-    if (!model_.init(gpu, model_dir, expert_slots, err, memory(context, ram_slots))) return false;
+bool VkEngine::init(ops::VkIgpuNvfp4& gpu, const std::string& model_dir, uint32_t expert_slots,
+                    const VkModel::Memory& memory, std::string& err) {
+    if (!model_.init(gpu, model_dir, expert_slots, err, memory)) return false;
     expert_slots_ = expert_slots;
     history_.reserve(max_ctx());
     logits_.resize(S::kVocabSize);
@@ -175,12 +175,55 @@ server::CompactPrefixStatus VkEngine::compact_prefix(const std::vector<int32_t>&
     return cancelled ? Status::Preempted : Status::Error;
 }
 
-bool VkEngine::forward_token(int32_t token, bool compute_logits, std::string& err) {
-    const auto before = model_.layers().cache_stats();
-    if (!forward(std::span(&token, 1), compute_logits, err)) return false;
+void VkEngine::count_decode(const VkLayers::CacheStats& before) {
     const auto after = model_.layers().cache_stats();
     decode_lookups_ += after.lookups - before.lookups;
     decode_misses_ += after.misses - before.misses;
+}
+
+bool VkEngine::forward_token(int32_t token, bool compute_logits, std::string& err) {
+    const auto before = model_.layers().cache_stats();
+    if (!forward(std::span(&token, 1), compute_logits, err)) return false;
+    count_decode(before);
+    return true;
+}
+
+bool VkEngine::speculative_step(int32_t token, uint32_t max_new_tokens, const SamplingParams& params,
+                                const std::vector<int32_t>& recent, std::vector<int32_t>& out, std::string& err,
+                                server::JsonGrammarRunner* grammar, server::ToolChoiceRunner* tool_choice) {
+    out.clear();
+    if ((grammar && grammar->is_active()) || (tool_choice && tool_choice->is_active() && tool_choice->is_constraining()) ||
+        max_new_tokens < 2 || history_.size() + 2 > max_ctx()) {
+        out.resize(1);
+        return forward_token(token, true, err) && sample_next(params, recent, out[0], err, grammar, tool_choice);
+    }
+    // The caller has to see these tokens before the next one can be chosen.
+    const auto last = [&](int32_t t) {
+        return t == S::kEosTokenId || t == S::kEotTokenId || (grammar && t == grammar->activate_after_tok()) ||
+               (tool_choice && (t == tool_choice->activate_after_tok() ||
+                                (tool_choice->disable_parallel() && t == tool_choice->tool_call_close_id())));
+    };
+    std::vector<int32_t> all;  // `recent` and the tokens of this step, for the penalty
+    if (params.repetition_penalty != 1.0f) all = recent;
+    const auto before = model_.layers().cache_stats();
+    logits_valid_ = false;
+    const bool ok = model_.speculate(token, max_new_tokens, params, [&](std::span<const float> logits, uint32_t position) {
+        std::ranges::copy(logits, scratch_.begin());
+        out.push_back(sample_logits(scratch_, all, params, position));
+        if (params.repetition_penalty != 1.0f) all.push_back(out.back());
+        return !last(out.back());
+    }, out, err);
+    if (!ok) {
+        std::string ignored;
+        reset(ignored);
+        return false;
+    }
+    count_decode(before);
+    history_.push_back(token);
+    history_.insert(history_.end(), out.begin(), out.end() - 1);
+    tokens_ += out.size();
+    std::ranges::copy(model_.last_logits(), logits_.begin());
+    logits_valid_ = true;
     return true;
 }
 
@@ -232,6 +275,10 @@ server::ServeEngineStats VkEngine::stats() const {
     out.decode_expert_hits = decode_lookups_ - decode_misses_;
     out.decode_expert_misses = decode_misses_;
     out.grammar_forced_tokens = forced_tokens_;
+    const auto& spec = model_.speculation_stats();
+    out.spec_rounds = spec.steps;
+    out.spec_drafted = spec.guesses;
+    out.spec_accepted = spec.tokens - spec.steps;
     return out;
 }
 

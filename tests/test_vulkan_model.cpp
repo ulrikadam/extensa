@@ -209,3 +209,102 @@ bool test_vulkan_model(extensa::ops::VkIgpuNvfp4& gpu, const char* model_dir, co
     }
     return true;
 }
+
+// Speculative steps must give exactly the tokens and logits of single steps,
+// whatever the drafter proposes, also around snapshots.
+bool test_vulkan_draft(extensa::ops::VkIgpuNvfp4& gpu, const char* model_dir, const char* drafter_dir, const char* token_file,
+                       uint32_t slots, uint32_t generate) {
+    std::string err, unused;
+    auto fail = [&](const char* what) {
+        std::fprintf(stderr, "%s: %s\n", what, err.c_str());
+        return false;
+    };
+    std::vector<int32_t> tokens;
+    std::ifstream file(token_file);
+    for (int32_t t; file >> t;) tokens.push_back(t);
+    if (tokens.empty() || generate < 32) return fail("Expected token IDs and at least 32 tokens to generate");
+    const uint32_t context = std::max(S::kIdxBudget, uint32_t(tokens.size() + generate + 3) / 4 * 4);
+    Model model;
+    if (!model.init(gpu, model_dir, slots, err, {context, 2, 2, 0, drafter_dir})) return fail("Model init failed");
+
+    std::vector<float> logits(S::kVocabSize), scratch;
+    const auto pick = [&](std::span<const float> row, const extensa::SamplingParams& params, uint32_t position) {
+        scratch.assign(row.begin(), row.end());
+        return extensa::models::qwen4_moe::sample_logits(scratch, {}, params, position);
+    };
+    const auto prompt = [&] {
+        model.reset();
+        for (size_t pos = 0; pos < tokens.size(); pos += Model::max_window()) {
+            const size_t n = std::min<size_t>(Model::max_window(), tokens.size() - pos);
+            const bool end = pos + n == tokens.size();
+            if (!model.forward(std::span<const int32_t>(tokens).subspan(pos, n), std::span(logits).first(end ? S::kVocabSize : 0), err)) return false;
+        }
+        return true;
+    };
+    std::array<Model::Guess, 3> guesses;
+    std::array<int32_t, 1> token{tokens[0]};
+    if (model.try_tokens(token, logits, unused) || model.keep(1, unused) || model.draft(tokens[0], {}, guesses, unused))
+        return fail("Speculation started without a sequence");
+
+    for (const float temperature : {0.0f, 0.8f}) {
+        extensa::SamplingParams params;
+        params.temperature = temperature;
+        params.seed = 11;
+        std::vector<int32_t> want, got, step;
+        std::vector<std::vector<float>> rows;
+        if (!prompt()) return fail("Prompt failed");
+        auto start = Clock::now();
+        for (want.push_back(pick(logits, params, model.position())); want.size() <= generate;) {
+            if (!model.forward(std::span(&want.back(), 1), logits, err)) return fail("Generation failed");
+            rows.push_back(logits);
+            want.push_back(pick(logits, params, model.position()));
+        }
+        const double plain = seconds(start);
+
+        if (!prompt()) return fail("Prompt failed");
+        const auto before = model.speculation_stats();
+        start = Clock::now();
+        bool same = true, saved = false;
+        for (got.push_back(pick(logits, params, model.position())); got.size() <= generate;) {
+            size_t row = got.size() - 1;
+            const bool ok = model.speculate(got.back(), uint32_t(generate + 1 - got.size()), params, [&](std::span<const float> l, uint32_t position) {
+                same = same && row < rows.size() && std::ranges::equal(l, rows[row++]);
+                step.push_back(pick(l, params, position));
+                return true;
+            }, step, err);
+            if (!ok) return fail("Speculation failed");
+            got.insert(got.end(), step.begin(), step.end());
+            same = same && std::ranges::equal(model.last_logits(), rows[got.size() - 2]) && model.position() == tokens.size() + got.size() - 1;
+            if (!saved && got.size() > generate / 2) {  // leave the sequence and come back in the middle
+                saved = true;
+                if (!model.save(0, err) || !model.forward(std::span<const int32_t>(tokens).first(1), {}, err) || !model.restore(0, err))
+                    return fail("Snapshot failed");
+            }
+        }
+        const auto after = model.speculation_stats();
+        const double mean = double(after.tokens - before.tokens) / double(after.steps - before.steps);
+        std::printf("temperature %.1f: %u tokens, %.2f per step, %.1f ms/token instead of %.1f\n", temperature, generate, mean,
+                    1e3 * seconds(start) / generate, 1e3 * plain / generate);
+        if (!same || got != want) return fail("Speculation changes the result");
+        if (mean < 1.3) return fail("The drafter is of no use");
+    }
+
+    // Keep less than what was tried, then continue one token at a time.
+    std::vector<float> many(size_t(Model::kMaxTry) * S::kVocabSize), one(S::kVocabSize), kept(S::kVocabSize);
+    std::array<int32_t, Model::kMaxTry> window;
+    for (uint32_t i = 0; i < window.size(); ++i) window[i] = tokens[i % tokens.size()];
+    if (!prompt() || !model.save(1, err)) return fail("Prompt failed");
+    for (uint32_t keep = 1; keep <= Model::kMaxTry; ++keep) {
+        if (!model.restore(1, err) || !model.try_tokens(window, many, err) || !model.keep(keep, err)) return fail("Keeping failed");
+        if (model.keep(1, unused)) return fail("Kept the same window twice");
+        if (!model.forward(token, kept, err)) return fail("Forward failed");
+        if (!model.restore(1, err)) return fail("Restore failed");
+        for (uint32_t i = 0; i < keep; ++i) {
+            if (!model.forward(std::span(&window[i], 1), one, err)) return fail("Forward failed");
+            if (!std::equal(one.begin(), one.end(), many.begin() + ptrdiff_t(i * one.size()))) return fail("A tried token differs");
+        }
+        if (!model.forward(token, one, err) || one != kept) return fail("The kept state differs");
+    }
+    std::puts("Speculation: bit-exact PASS");
+    return true;
+}

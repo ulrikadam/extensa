@@ -6,6 +6,7 @@
 #include "extensa/models/qwen4_moe/shape.hpp"
 #include "extensa/ops/vk_igpu_nvfp4.hpp"
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <span>
@@ -96,9 +97,32 @@ public:
     // the range includes layer 1. Past 2048 tokens, attention covers the blocks
     // chosen by the sparse indexer. After a failure the affected layers accept
     // position zero only and the expert cache is empty.
+    // A provisional window leaves the sequence where it was, until keep().
     bool forward(uint32_t first, uint32_t count, uint32_t pos, std::span<float> residual,
                  std::span<const float> ple, std::string& err, Trace* trace = nullptr,
-                 std::span<float> logits = {});
+                 std::span<float> logits = {}, bool provisional = false);
+
+    // Speculation with the DFlash2 drafter, a small model that guesses several
+    // tokens at once from activations of this one. Load it after the output
+    // head and before the snapshots. A window of up to kDraftBlock tokens can
+    // then be provisional, and gives the same results as its tokens one by one.
+    static constexpr uint32_t kDraftBlock = 8, kDraftLayers = 5, kDraftTopK = 16, kDraftRank = 256;
+    // The drafter reads what enters attention in these layers.
+    static constexpr std::array<uint32_t, 5> kDraftTaps{20, 24, 28, 32, 36};
+    bool load_drafter(const SafeTensorsArchive& archive, std::string& err);
+    bool has_drafter() const;
+    // Advance the sequence by the first `count` tokens of the provisional window.
+    bool keep(uint32_t count, std::string& err);
+    // For each position after the next one, the best tokens with their scores,
+    // and the features that rank one token after another.
+    struct DraftRow {
+        std::array<int32_t, kDraftTopK> ids;
+        std::array<float, kDraftTopK> logits;
+        std::array<float, kDraftRank> features;
+    };
+    // `x` holds the embeddings of the next token and of one mask for each row.
+    // The first rows do not depend on how many follow. Up to three cost less.
+    bool draft(std::span<const float> x, std::span<DraftRow> out, std::string& err);
 
     // Copies of the sequence state in VRAM, for layers that share one position.
     // Allocate them once every layer is loaded. A snapshot copies the recurrent

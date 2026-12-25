@@ -23,8 +23,9 @@ public:
     static constexpr uint32_t kMaxPairs = 128;
     static constexpr uint32_t kMaxWidth = 8192;
     static constexpr uint32_t kMaxWeights = kMaxWidth * 2048;
+    static constexpr uint32_t kMaxPackedColumns = 10240;  // for quantize_q6 without a projection
     static constexpr uint32_t q6_tile_rows(uint32_t cols) {
-        if (!cols || cols > kMaxWidth || cols % 1024) return 0;
+        if (!cols || cols > kMaxPackedColumns || cols % 1024) return 0;
         return kMaxWeights / cols < kMaxWidth ? kMaxWeights / cols : kMaxWidth;
     }
     enum class Device { Integrated, Discrete };

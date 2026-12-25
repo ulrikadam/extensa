@@ -41,8 +41,8 @@ void main() {
             g = fma(dot8(gw[2u * p], gw[2u * p + 1u], xa, xb), gs[p], g);
             v = fma(dot8(uw[2u * p], uw[2u * p + 1u], xa, xb), us[p], v);
         }
-        g = subgroupAdd(g) * gate_scale;
-        v = subgroupAdd(v) * up_scale;
-        if (lane == 0u) pc.y.v[pair * 512u + row] = (g / (1.0 + exp(-g))) * v;
+        // Rounded like expert_up_gemm.
+        precise float a = subgroupAdd(g) * gate_scale, silu = a / (1.0 + exp(-a)), b = subgroupAdd(v) * up_scale, y = silu * b;
+        if (lane == 0u) pc.y.v[pair * 512u + row] = y;
     }
 }

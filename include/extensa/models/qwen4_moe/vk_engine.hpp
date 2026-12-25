@@ -20,10 +20,11 @@ namespace extensa::models::qwen4_moe {
 class VkEngine {
 public:
     static constexpr uint32_t kSnapshots = 6, kBanks = 3;  // up to three separate conversations
-    static constexpr VkModel::Memory memory(uint32_t context, uint32_t ram_slots = 0) { return {context, kSnapshots, kBanks, ram_slots}; }
+    // `drafter` is the directory of the DFlash2 drafter, or empty.
+    static VkModel::Memory memory(uint32_t context, const std::string& drafter) { return {context, kSnapshots, kBanks, 0, drafter}; }
 
     // `gpu` must be an initialized discrete device and outlive this object.
-    bool init(ops::VkIgpuNvfp4& gpu, const std::string& model_dir, uint32_t expert_slots, uint32_t ram_slots, uint32_t context,
+    bool init(ops::VkIgpuNvfp4& gpu, const std::string& model_dir, uint32_t expert_slots, const VkModel::Memory& memory,
               std::string& err);
 
     bool prefill_cached(const std::vector<int32_t>& prompt, uint32_t& cached, std::string& err, uint32_t sys_prefix_hint,
@@ -37,12 +38,17 @@ public:
     bool forward_token(int32_t token, bool compute_logits, std::string& err);
     bool sample_next(const SamplingParams& params, const std::vector<int32_t>& recent, int32_t& out, std::string& err,
                      const server::JsonGrammarRunner* grammar, server::ToolChoiceRunner* tool_choice);
+    // Run `token` and the ones after it that the drafter predicts. `out` gets
+    // the token after each of them, the same as with one token per step.
+    bool speculative_step(int32_t token, uint32_t max_new_tokens, const SamplingParams& params,
+                          const std::vector<int32_t>& recent, std::vector<int32_t>& out, std::string& err,
+                          server::JsonGrammarRunner* grammar, server::ToolChoiceRunner* tool_choice);
     bool reset(std::string& err);  // the current sequence only, snapshots stay valid
 
     uint32_t max_ctx() const { return model_.layers().context(); }
     int32_t current_pos() const { return int32_t(model_.position()); }
     uint32_t active_expert_slots() const { return expert_slots_; }
-    bool has_drafter() const { return false; }
+    bool has_drafter() const { return model_.has_drafter(); }
     bool healthy() const { return model_.layers().healthy(); }
     server::ServeEngineStats stats() const;
     RadixCacheStats radix_cache_stats() const { return prefix_stats_; }
@@ -61,6 +67,7 @@ private:
     bool save(bool with_logits, std::string& err);
     bool restore(Snapshot& s, std::string& err);
     void forget_lost_snapshots();
+    void count_decode(const VkLayers::CacheStats& before);
 
     VkModel model_;
     uint32_t expert_slots_{0};

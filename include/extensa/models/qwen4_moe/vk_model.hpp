@@ -34,6 +34,7 @@ public:
         uint32_t snapshots{0};
         uint32_t banks{1};  // attention caches shared by the snapshots, see VkLayers
         uint32_t ram_slots{0};  // experts kept in host memory after they leave VRAM, at most
+        std::string drafter;    // directory of the DFlash2 drafter, or empty
     };
     // `gpu` must be an initialized discrete device and outlive this object.
     bool init(ops::VkIgpuNvfp4& gpu, const std::string& model_dir, uint32_t expert_slots, std::string& err,
@@ -43,13 +44,42 @@ public:
     // the desktop and other programs.
     static uint32_t default_expert_slots(const ops::VkIgpuNvfp4& gpu, const Memory& memory);
     // Memory::ram_slots that leave 4 GiB of the available host memory free.
-    static uint32_t default_ram_slots();
+    static uint32_t default_ram_slots(const Memory& memory);
 
     // Append 1..max_window() tokens. `logits` receives one row for each of the
     // last logits.size() / vocab tokens, and may be empty. After a
     // failure, call reset() before continuing.
     bool forward(std::span<const int32_t> tokens, std::span<float> logits, std::string& err);
     void reset();
+
+    // Speculative decoding. Runs `next` along with the tokens that the drafter
+    // expects after it. For each token, from `next` on, choose() receives its
+    // logits, which are those of forward() for one token at a time, and appends
+    // the token to follow to `out`. It returns false to end the step there. The
+    // step goes on while the choices are the expected tokens, at most `limit`
+    // times. All of `out` but its last token has then run.
+    using Choose = std::function<bool(std::span<const float> logits, uint32_t position)>;
+    struct SpeculationStats {
+        uint64_t steps{0}, guesses{0}, tokens{0};  // of the steps with a draft
+    };
+    bool speculate(int32_t next, uint32_t limit, const SamplingParams& params, const Choose& choose,
+                   std::vector<int32_t>& out, std::string& err);
+    const SpeculationStats& speculation_stats() const { return speculation_; }
+    // After speculate(), the logits that gave the last token of `out`.
+    std::span<const float> last_logits() const { return last_logits_; }
+
+    // Its parts. draft() draws guesses like sample_logits(). try_tokens() runs
+    // tokens without moving the sequence, and keep() advances it by the first
+    // `count` of them.
+    static constexpr uint32_t kMaxTry = VkLayers::kDraftBlock;
+    struct Guess {
+        int32_t token{0};
+        float confidence{0};  // the drafter's own probability for this token
+    };
+    bool has_drafter() const { return layers_.has_drafter(); }
+    bool draft(int32_t next, const SamplingParams& params, std::span<Guess> out, std::string& err);
+    bool try_tokens(std::span<const int32_t> tokens, std::span<float> logits, std::string& err);
+    bool keep(uint32_t count, std::string& err);
     // Keep or bring back the whole sequence state, `index` < `snapshots`.
     bool save(uint32_t index, std::string& err);
     bool restore(uint32_t index, std::string& err);
@@ -73,6 +103,7 @@ private:
         uint64_t offset{0}, rows{0};
     };
     bool init_ple(std::string& err);
+    bool init_drafter(const std::string& dir, std::string& err);
     bool read_inputs(std::span<const int32_t> tokens, std::string& err);
 
     SafeTensorsArchive archive_;
@@ -94,6 +125,18 @@ private:
         uint32_t pos{0};
     };
     std::vector<Mark> marks_;
+    // [vocabulary, kDraftRank] BF16 factors that score a token after another
+    std::vector<uint16_t> predecessor_, successor_;
+    std::vector<float> draft_x_;  // embeddings of the next token, then of the masks
+    std::array<int32_t, kMaxTry> tried_{};
+    uint32_t tried_count_{0};
+    std::vector<float> tried_logits_;
+    std::span<const float> last_logits_;  // in tried_logits_
+    SpeculationStats speculation_;
+    // Drafts are longer in predictable text, and pause where they cost more
+    // time than they save.
+    uint32_t draft_rows_{3}, pause_{0}, next_pause_{4};
+    double profit_{0.5};  // recent average, in tokens per draft
 };
 
 }  // namespace extensa::models::qwen4_moe

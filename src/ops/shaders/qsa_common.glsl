@@ -36,6 +36,7 @@ layout(push_constant) uniform Push {
     float eps;
     uint batch;
     uint stride;
+    uint keep_tail;     // leave index_tail as it is
 } pc;
 #define layer_start 0u
 #define position pc.position

@@ -24,6 +24,7 @@ void main() {
         h0 = h1;
         h1 = h2;
         h2 = x;
+        if ((flags & 8u) != 0u) continue;
         a = a / (1.0 + exp(-a));
         if (head < 32u) a *= inversesqrt(subgroupAdd(dot(a, a)) + eps);
         prepared[t * 2048u + c] = a;
