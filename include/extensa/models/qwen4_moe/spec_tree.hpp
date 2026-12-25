@@ -15,29 +15,14 @@
 
 namespace extensa::models::qwen4_moe {
 
-// Retired runtime toggles hardcoded to their exact unset defaults (kept as temporary wrappers for engine callers).
-bool stoch_calib_enabled();      // true
-bool stoch_kcand32_enabled();    // false
-bool stoch_tree_enabled();       // false
-bool stoch_ema_enabled();        // true
-
-bool draft_shaping_enabled();    // true
-float draft_shaping_scale();     // 0.6f
-float draft_shaping_top_p();     // 0.9f
-bool causal_trim_enabled();      // false
+// Live draft-shaping knobs (env-backed) and the causal-trim default tau.
+float draft_shaping_scale();     // EXTENSA_DRAFT_TEMP_SCALE, clamped [0.2, 1.5], default 0.6f
+float draft_shaping_top_p();     // EXTENSA_DRAFT_TOP_P, clamped (0, 1], default 0.9f
+// Wave 5A: engine-side shaping resolution gated on all_vram. The env overrides above apply ONLY
+// when all_vram is true; hybrid / RTX 5060 keep the historical 0.60 / 0.90 constants bit-identically.
+float draft_shaping_fixed_mult(bool use_stoch, bool all_vram, float scale = draft_shaping_scale());
+float draft_shaping_eff_top_p(float params_top_p, bool use_stoch, bool all_vram, float top_p = draft_shaping_top_p());
 float causal_trim_tau(bool greedy);  // 0.25f greedy / 0.35f sampled
-uint32_t causal_trim_kmin();     // 2u
-
-bool df2_p0_kcand40_enabled();     // false
-bool df2_slot_shaping_enabled();   // false
-bool causal_6p2_tree_enabled();    // false
-float causal_6p2_entropy_thresh(); // 2.0f
-bool online_spec_bias_enabled();   // false
-float online_spec_alpha();         // 0.35f
-bool sam_shadow_view_enabled();    // true
-bool moe_tail_mask_enabled();      // false
-float moe_tail_mask_tau();         // 0.10f
-bool overlap_q8_router_enabled();  // true
 
 // Zero-extra-V budget-matched causal decision for lossless T>0 2nd-candidate Branch B (V_A + V_B == V_chosen).
 // Depends ONLY on pre-draw root quantities (h0, res_mass0, top1_nom0), chosen V, and SpecCostModel history
@@ -180,6 +165,15 @@ uint32_t compute_causal_trim_window(const float* conf,
                                     bool greedy,
                                     float tau_override = -1.0f,
                                     uint32_t kmin_override = 0u);
+
+// Wave 5A (EXTENSA_ALL_VRAM_ADAPTIVE_V): snap a causal-trim verify window to the all_vram
+// {3, 5, 8} ladder ({2,3}->3, {4,5}->5, {6,7,8}->8), clamped to max_V.
+uint32_t quantize_all_vram_verify_width(uint32_t V, uint32_t max_V);
+
+// Wave 5A: EXTENSA_ALL_VRAM_TRIM_TAU override for the mode-2 causal trim (default 0.30 sampled /
+// 0.22 greedy). Returns the per-mode default when unset or invalid.
+float all_vram_trim_override();
+float all_vram_trim_tau(bool greedy, float override_tau = all_vram_trim_override());
 
 // Opt-in FLy entropy-gated relaxed speculation (EXTENSA_SPEC_RELAXED=0 / --spec-relaxed, STRICTLY OFF by default).
 struct SpecRelaxedConfig {
@@ -395,6 +389,24 @@ struct alignas(16) DraftTreeConfig {
     uint32_t pad1{0u};
 };
 static_assert(sizeof(DraftTreeConfig) <= 256u, "DraftTreeConfig must fit in 256-byte pinned staging slot");
+
+// Wave 3 (all_vram large Blackwell): arm the stochastic 6-template DP + SpecTr-GBV tree for one draft round.
+// Bounds the tree to [min_nodes, max_nodes] (max_nodes already clamped by max_V = min(B, max_new_tokens, rem_ctx))
+// and seeds the DP with the live SpecCostModel per-depth sigma[] + measured step costs. Leaves the ReAnchor and
+// SAM fields untouched so callers may set them before or after.
+void configure_stoch_tree(DraftTreeConfig& cfg,
+                          uint32_t max_nodes,
+                          uint32_t min_nodes,
+                          const float* sigma,
+                          uint32_t n_sigma,
+                          float draft_overhead_ms,
+                          float verify_fixed_ms,
+                          float verify_var_unit_ms);
+
+// Host invariant check on a drafter-emitted tree before it drives verify_ids, SpecTr-GBV verify and the tree
+// commit: 2 <= n_nodes <= min(max_nodes, kMaxNodes), strict topological parents, consistent depth / child_mask /
+// ancestor chains, and det_mask confined to real non-root nodes.
+bool drafted_tree_valid(const TreeSpecDesc& t, uint32_t max_nodes);
 
 // Wave 2: Strictly causal entropy-gated asymmetric 5+2 SpecTr-GBV tree selector (identical on GPU and CPU!).
 // Computed from pre-draw slot-0 entropy H0 ONLY -> 0% TVD drift!

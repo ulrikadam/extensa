@@ -25,13 +25,6 @@
 #include "extensa/models/qwen4_moe/vision.hpp"
 #include "extensa/models/qwen4_moe/vision_npu.hpp"
 #endif
-#ifdef EXTENSA_MODEL_INKLING2_MINI
-#include "extensa/models/inkling2_mini/config.hpp"
-#include "extensa/models/inkling2_mini/engine.hpp"
-#include "extensa/models/inkling2_mini/ops.hpp"
-#include "extensa/models/inkling2_mini/shape.hpp"
-#include "extensa/models/inkling2_mini/weights.hpp"
-#endif
 #include "extensa/ops/cpu_nvfp4.hpp"
 #include "extensa/ops/vk_igpu_nvfp4.hpp"
 #include "extensa/ops/fp8_pack.hpp"
@@ -97,6 +90,13 @@ void test_real_qwen4_metadata_and_tokenizer();
 #endif
 #ifdef EXTENSA_MODEL_QWEN4_MOE
 void test_phase2_kernels_parity();
+#endif
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+void test_w5_router_top8_plan_parity();
+void test_w5_q6_fusion_parity();
+void test_w5_gdn_qsa_parity();
+void test_w5_spec_fold_parity();
+void test_w5_tail_ple_parity();
 #endif
 #ifdef EXTENSA_MODEL_QWEN4_MOE
 void test_phase4_dflash2_kernels();
@@ -184,16 +184,4 @@ void test_prefill_phase7c_dense_floor_kernels();
 void test_v08_b3_b7_vram_cache_parity();
 void test_blackwell_graph_d3_d5_parity();
 void test_prefill_qsa_gdn_v4();
-#endif
-#ifdef EXTENSA_MODEL_INKLING2_MINI
-void test_inkling2_shape_and_schedule();
-#endif
-#ifdef EXTENSA_MODEL_INKLING2_MINI
-void test_inkling2_kernels_parity();
-#endif
-#ifdef EXTENSA_MODEL_INKLING2_MINI
-void test_inkling2_softcap_moe_gpu_cpu_parity();
-#endif
-#ifdef EXTENSA_MODEL_INKLING2_MINI
-void test_real_inkling2_metadata_and_tokenizer();
 #endif

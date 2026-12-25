@@ -22,12 +22,7 @@
 #include "extensa/models/qwen4_moe/weights.hpp"
 #endif
 
-#ifdef EXTENSA_MODEL_INKLING2_MINI
-#include "extensa/models/inkling2_mini/config.hpp"
-#include "extensa/models/inkling2_mini/engine.hpp"
-#include "extensa/models/inkling2_mini/weights.hpp"
-#endif
-
+#include <cuda_runtime_api.h>
 #include <algorithm>
 #include <atomic>
 #include <charconv>
@@ -44,17 +39,30 @@
 #include <thread>
 #include <vector>
 #ifndef _WIN32
+#include <dlfcn.h>
 #include <fcntl.h>
+#include <sys/utsname.h>
+#ifdef __GLIBC__
+#include <gnu/libc-version.h>
+#endif
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
+
+namespace extensa::server {
+// Defined in http_server.cpp: per-engine fused forward + sample decode step for the non-speculative loop
+// (ServeEngine has no slot for it). Register after binding an engine; clear before tearing it down.
+using DecodeStepFn = bool (*)(void* ctx, int32_t token, const SamplingParams& params,
+                              const std::vector<int32_t>& recent_tokens, int32_t& out_token, std::string& err,
+                              const JsonGrammarRunner* grammar, ToolChoiceRunner* tool_choice);
+void set_decode_step_hook(const void* ctx, DecodeStepFn fn);
+}  // namespace extensa::server
 
 namespace {
 
 enum class ModelArch : uint8_t {
     Unknown = 0,
     Qwen4Moe = 1,
-    Inkling2Mini = 2,
 };
 
 ModelArch detect_model_arch(const std::string& model_dir, std::string& raw_type, std::string& err) {
@@ -75,16 +83,12 @@ ModelArch detect_model_arch(const std::string& model_dir, std::string& raw_type,
     if (raw_type == "qwen4_moe" || raw_type == "qwen4_moe_text" || raw_type == "qwen3_5_moe") {
         return ModelArch::Qwen4Moe;
     }
-    if (raw_type == "inkling2_loop" || raw_type == "inkling2_loop_text") {
-        return ModelArch::Inkling2Mini;
-    }
 
     if (const auto* archs = root.get("architectures"); archs && archs->is_array()) {
         for (const auto& a : archs->as_array()) {
             if (!a.is_string()) continue;
             const std::string& s = a.as_string();
             if (s.find("Qwen4") != std::string::npos) return ModelArch::Qwen4Moe;
-            if (s.find("Inkling2") != std::string::npos) return ModelArch::Inkling2Mini;
         }
     }
 
@@ -98,14 +102,58 @@ std::string compiled_models_list() {
     if (!s.empty()) s += ",";
     s += "qwen4_moe";
 #endif
-#ifdef EXTENSA_MODEL_INKLING2_MINI
-    if (!s.empty()) s += ",";
-    s += "inkling2_mini";
-#endif
     return s.empty() ? "(none)" : s;
 }
 
 constexpr const char* kExtensaVersion = "0.8.2";
+
+void print_doctor() {
+    std::printf("Extensa %s (git %s)\n", kExtensaVersion, EXTENSA_REVISION);
+    std::string driver = "unknown";
+    std::string cpu = "unknown";
+#ifdef _WIN32
+    std::puts("OS: Windows");
+    if (const char* name = std::getenv("PROCESSOR_IDENTIFIER")) cpu = name;
+    const char* uring = "n/a";
+    const char* pcre = "linked";
+#else
+    struct utsname os{};
+    uname(&os);
+    const char* glibc = "n/a";
+#ifdef __GLIBC__
+    glibc = gnu_get_libc_version();
+#endif
+    std::printf("OS: %s %s %s, glibc %s\n", os.sysname, os.release, os.machine, glibc);
+    std::ifstream("/sys/module/nvidia/version") >> driver;
+    std::ifstream info("/proc/cpuinfo");
+    for (std::string line; std::getline(info, line);) {
+        if (line.starts_with("model name") && line.find(": ") != std::string::npos) {
+            cpu = line.substr(line.find(": ") + 2);
+            break;
+        }
+    }
+    const char* uring = dlsym(RTLD_DEFAULT, "io_uring_queue_init") ? "OK" : "missing";
+    const char* pcre = dlsym(RTLD_DEFAULT, "pcre2_compile_8") ? "OK" : "missing";
+#endif
+    std::printf("CPU: %s (%u threads), %.1f GiB RAM\n", cpu.c_str(), std::thread::hardware_concurrency(),
+                extensa::query_host_mem_info().total_bytes / 1073741824.0);
+    int runtime = 0;
+    std::printf("NVIDIA driver: %s, CUDA runtime ", driver.c_str());
+    if (cudaRuntimeGetVersion(&runtime) == cudaSuccess) {
+        std::printf("%d.%d\n", runtime / 1000, runtime / 10 % 100);
+    } else {
+        std::puts("unavailable");
+    }
+    cudaDeviceProp gpu{};
+    const auto status = cudaGetDeviceProperties(&gpu, 0);
+    if (status == cudaSuccess) {
+        std::printf("GPU 0: %s (sm_%d%d), %zu MiB VRAM\n", gpu.name, gpu.major, gpu.minor,
+                    gpu.totalGlobalMem >> 20);
+    } else {
+        std::printf("GPU 0: %s\n", cudaGetErrorString(status));
+    }
+    std::printf("Libraries: liburing %s, PCRE2 %s\n", uring, pcre);
+}
 
 void print_usage() {
     const std::string mods = compiled_models_list();
@@ -114,33 +162,40 @@ void print_usage() {
         "Usage:\n"
         "  extensa inspect     <model_dir> [--ctx N] [--kv-mode auto|int8|int4]\n"
         "  extensa tokenize    <model_dir> --prompt TEXT [--prompt-file PATH] [--effort LEVEL]\n"
-        "  extensa load-test   <model_dir> [--lora <lora_dir>] [--lora-scale F] [--ctx N] [--kv-mode auto|int8|int4] [--buffered-ple]\n"
+        "  extensa load-test   <model_dir> [--lora <lora_dir>] [--lora-scale F] [--ctx N] [--kv-mode auto|int8|int4] [--buffered-ple|--direct-ple]\n"
         "  extensa generate    <model_dir> (--prompt TEXT | --prompt-file PATH | --prompt-ids-file PATH) [--image PATH]...\n"
         "                      [--lora <lora_dir>] [--lora-scale F] [--dflash <dflash_dir>] [--spec-window N] [--spec-relaxed TAU[/H]] [--max-tokens N]\n"
         "                      [--temp F] [--top-p F] [--top-k N] [--rep-penalty F] [--seed N] [--effort LEVEL]\n"
-        "                      [--ctx N] [--kv-mode auto|int8|int4] [--vram-headroom MiB] [--ple-cache-mb N] [--buffered-ple] [--raw] [--profile]\n"
+        "                      [--ctx N] [--kv-mode auto|int8|int4] [--vram-headroom MiB] [--ple-cache-mb N] [--buffered-ple|--direct-ple] [--raw] [--profile]\n"
         "                      [--prefix-cache-dir PATH] [--prefix-cache-disk-mib N] [--json-object | --json-schema PATH]\n"
         "                      [--expert-profile PATH] [--deterministic-promotions]\n"
         "  extensa dump-logits <model_dir> (--prompt TEXT | --prompt-file PATH | --prompt-ids-file PATH) --out FILE.f32\n"
-        "                      [--lora <lora_dir>] [--lora-scale F] [--ctx N] [--kv-mode auto|int8|int4] [--ple-cache-mb N] [--rows-from N]\n"
+        "                      [--lora <lora_dir>] [--lora-scale F] [--ctx N] [--kv-mode auto|int8|int4] [--ple-cache-mb N] [--rows-from R] [--prefill-stride N]\n"
         "  extensa serve       <model_dir> [--lora <lora_dir>] [--lora-scale F] [--dflash <dflash_dir>] [--spec-window N] [--spec-relaxed TAU[/H]]\n"
         "                      [--host 127.0.0.1] [--port 8087] [--model-name ID] [--api-key-file PATH] [--cors-origin ORIGIN] [--idle-sleep SEC]\n"
-        "                      [--sse-keepalive-ms N]\n"
-        "                      [--temp F] [--top-p F] [--top-k N] [--ctx N] [--kv-mode auto|int8|int4] [--vram-headroom MiB] [--ple-cache-mb N] [--effort LEVEL] [--buffered-ple]\n"
+        "                      [--lazy-start] [--sse-keepalive-ms N]\n"
+        "                      [--temp F] [--top-p F] [--top-k N] [--ctx N] [--kv-mode auto|int8|int4] [--vram-headroom MiB] [--ple-cache-mb N] [--effort LEVEL] [--buffered-ple|--direct-ple]\n"
         "                      [--prefix-cache-dir PATH] [--prefix-cache-disk-mib N]\n"
+        "  extensa doctor      Print system diagnostics for bug reports\n"
         "  extensa setup       (--list | <agent> [--dry-run|--apply|--check|--uninstall] [--force] [--url URL] [--model ID] [--provider NAME] [--api-key KEY] [--ctx N] [--config-path PATH])\n"
         "  extensa --help | --version\n"
         "\n"
         "  qwen4_moe defaults: --kv-mode auto picks int4 on <= 10 GiB GPUs at --ctx >= 32768 (else int8); serve enables a\n"
         "  2,048 MiB lazy NVMe prefix cache when >= 16 GiB disk is free (--prefix-cache-disk-mib 0 disables); pass --expert-store mmap on 16 GB Linux hosts.\n"
         "  --effort LEVEL: off|none|disabled, minimal, low, medium, high, xhigh|max, or a number in [0, 1]; qwen4_moe folds\n"
-        "  minimal->low and medium->high, inkling2_mini keeps each level (0.1/0.2/0.7/0.9/0.99) and numbers as given.\n"
+        "  minimal->low and medium->high and maps numbers onto those levels.\n"
         "  Warm expert profile (generate/serve, override with --expert-profile): $XDG_CACHE_HOME/extensa/warm-cache/<model>-<hash>.bin\n"
         "  (~/.cache/... without XDG_CACHE_HOME), read fallback <model_dir>/.extensa-warm-cache.bin.\n"
+        "  --lora-allow-unapplied: skip unsupported routed-expert tensors in --lora (default: strict).\n"
+        "  --dflash: if the optional drafter fails to load, warn and continue without speculation.\n"
         "  --spec-relaxed (qwen4_moe): bare, 1, on or true = preset 0.5/1.2; 1.0 = tau 1; 0 or off disables.\n"
-        "  dump-logits --rows-from N still runs every token but writes only rows >= N (default 0).\n"
+        "  dump-logits --rows-from R writes decode rows >= R (default 0).\n"
+        "  --prefill-stride N instead prefills from scratch at lengths R+N, R+2N, ... and writes each last row.\n"
+        "  Prefixes under 96 tokens use chunked decode. Larger ones use GPU prefill when resources permit.\n"
         "  generate --deterministic-promotions (qwen4_moe): drain async expert-cache promotions at fixed boundaries (removes cache-timing races; not bit-exact text across batched GPU reductions); off by default.\n"
-        "  serve --sse-keepalive-ms N: SSE keepalive comment period while streaming prefill runs (default 15000, 0 disables).\n"
+        "  serve --sse-keepalive-ms N: SSE keepalive comment period during cold load and streaming prefill (default 15000, 0 disables).\n"
+        "  serve --lazy-start: listen (READY) with 0 MiB VRAM and load on the first inference POST; that request pays the\n"
+        "  cold load. Load errors return HTTP 503 or an in-stream error after SSE opens. Combine with --idle-sleep.\n"
         "  --host takes an IPv4 address or 'localhost'; serve warns when it binds a non-loopback address without --api-key-file.\n",
         kExtensaVersion, mods.c_str());
 }
@@ -216,7 +271,7 @@ bool cli_flag_takes_value(std::string_view a) {
         "--dflash", "--spec-window", "--expert-profile", "--effort", "--max-tokens", "--temp", "--top-p", "--top-k",
         "--rep-penalty", "--seed", "--host", "--port", "--model-name", "--api-key-file", "--cors-origin",
         "--idle-sleep", "--sse-keepalive-ms", "--vram-headroom", "--ple-cache-mb", "--expert-store", "--expert-store-path",
-        "--prefix-cache-dir", "--prefix-cache-disk-mib", "--kv-mode", "--json-schema", "--rows-from",
+        "--prefix-cache-dir", "--prefix-cache-disk-mib", "--kv-mode", "--json-schema", "--rows-from", "--prefill-stride",
     };
     for (const auto f : kValueFlags) {
         if (a == f) return true;
@@ -352,9 +407,8 @@ int cmd_tokenize(const std::string& model_dir, const std::string& prompt, const 
     opts.reasoning_effort = effort;
     const auto ids = tok.encode_chat(msgs, opts);
 
-    std::printf("Loaded %u tokens (%s) in %.1f ms. Encoded %zu tokens:\n",
+    std::printf("Loaded %u tokens (qwen4) in %.1f ms. Encoded %zu tokens:\n",
                 tok.vocab_size(),
-                tok.chat_format() == extensa::tokenizer::ChatFormat::Inkling2 ? "inkling2" : "qwen4",
                 load_ms, ids.size());
     for (int32_t id : ids) {
         const std::string piece = tok.decode_token(id);
@@ -426,6 +480,7 @@ int cmd_inspect_qwen4(const std::string& model_dir, uint32_t ctx_tokens, bool q4
 int cmd_load_test_qwen4(const std::string& model_dir,
                         const std::string& lora_dir,
                         float lora_scale,
+                        bool lora_allow_unapplied,
                         uint32_t ctx_tokens,
                         bool q4_kv,
                         bool direct_ple,
@@ -440,6 +495,7 @@ int cmd_load_test_qwen4(const std::string& model_dir,
     w.q4_kv = q4_kv;
     w.lora_dir = lora_dir;
     w.lora_scale = lora_scale;
+    w.lora_allow_unapplied = lora_allow_unapplied;
 
     const auto t_total0 = std::chrono::steady_clock::now();
     if (fast_load_env_enabled()) {
@@ -537,9 +593,28 @@ int cmd_load_test_qwen4(const std::string& model_dir,
     return 0;
 }
 
+std::unique_ptr<extensa::models::qwen4_moe::DFlash2Drafter> load_optional_drafter(
+        const std::string& dir, extensa::tokenizer::Qwen4Tokenizer& tok) {
+    if (dir.empty()) return nullptr;
+    auto df = std::make_unique<extensa::models::qwen4_moe::DFlash2Drafter>();
+    std::fprintf(stderr, "[extensa] loading DFlash2 drafter from %s...\n", dir.c_str());
+    std::string err;
+    if (!df->load(dir, err)) {
+        std::fprintf(stderr, "[extensa] WARNING: DFlash2 load failed: %s. Continuing without speculation.\n",
+                     err.c_str());
+        return nullptr;
+    }
+    df->set_shadow_tokenizer(&tok);
+    std::fprintf(stderr, "[extensa] dflash2 ready: %.1f MiB VRAM (block=%u, layers=%u, loaded in %.2fs)\n",
+                 static_cast<double>(df->vram_bytes()) / (1024.0 * 1024.0),
+                 df->block_size(), df->config().num_hidden_layers, df->load_sec());
+    return df;
+}
+
 int cmd_generate_qwen4(const std::string& model_dir,
                        const std::string& lora_dir,
                        float lora_scale,
+                       bool lora_allow_unapplied,
                        const std::string& dflash_dir,
                        uint32_t spec_window,
                        bool spec_relaxed_set,
@@ -631,6 +706,7 @@ int cmd_generate_qwen4(const std::string& model_dir,
     w.expert_store = expert_store;
     w.lora_dir = lora_dir;
     w.lora_scale = lora_scale;
+    w.lora_allow_unapplied = lora_allow_unapplied;
     if (use_fast_load) {
         if (!w.preload_host(model_dir, direct_ple, &gpu_wake.done, err)) {
             std::fprintf(stderr, "load error: %s\n", err.c_str());
@@ -657,18 +733,7 @@ int cmd_generate_qwen4(const std::string& model_dir,
                      ctx_tokens, AutoConfigPolicy::kInt4AutoCtxThreshold);
     }
 
-    DFlash2Drafter drafter;
-    if (!dflash_dir.empty()) {
-        std::fprintf(stderr, "[extensa] loading DFlash2 drafter from %s...\n", dflash_dir.c_str());
-        if (!drafter.load(dflash_dir, err)) {
-            std::fprintf(stderr, "dflash2 load error: %s\n", err.c_str());
-            return 1;
-        }
-        drafter.set_shadow_tokenizer(&tok);
-        std::fprintf(stderr, "[extensa] dflash2 ready: %.1f MiB VRAM (block=%u, layers=%u, loaded in %.2fs)\n",
-                     static_cast<double>(drafter.vram_bytes()) / (1024.0 * 1024.0),
-                     drafter.block_size(), drafter.config().num_hidden_layers, drafter.load_sec());
-    }
+    auto drafter = load_optional_drafter(dflash_dir, tok);
 
     std::fprintf(stderr, "[extensa] loading model from %s (ctx=%u, prompt=%zu tok)...\n",
                  model_dir.c_str(), ctx_tokens, prompt_ids.size());
@@ -677,7 +742,10 @@ int cmd_generate_qwen4(const std::string& model_dir,
         return 1;
     }
     Qwen4Engine eng;
-    if (!eng.init(&w, ctx_tokens, err, drafter.is_loaded() ? &drafter : nullptr, vram_headroom_mib, ple_cache_mb, q4_kv)) {
+    // direct_ple is still true here only for --direct-ple, dump-logits, or hosts outside the high-RAM auto policy,
+    // so it doubles as the "keep the 64 MiB PLE row cache default" signal for Qwen4Engine::init.
+    if (!eng.init(&w, ctx_tokens, err, drafter.get(), vram_headroom_mib, ple_cache_mb, q4_kv,
+                  /*direct_ple_explicit=*/direct_ple)) {
         std::fprintf(stderr, "engine init error: %s\n", err.c_str());
         return 1;
     }
@@ -692,7 +760,7 @@ int cmd_generate_qwen4(const std::string& model_dir,
         const bool dense_bf16 = (bf16_env != nullptr && std::atoi(bf16_env) != 0);
         const uint32_t dense_pol_bits = dense_packing_fingerprint_bits(dev, dense_bf16);
         const uint64_t model_fp = compute_model_fingerprint("qwen4_moe", model_dir, lora_dir, lora_scale,
-                                                            dflash_dir, dense_bf16, dense_pol_bits);
+                                                            drafter ? dflash_dir : "", dense_bf16, dense_pol_bits);
         std::string derr;
         if (!eng.configure_disk_prefix_cache(prefix_cache_opts, model_fp, derr)) {
             std::fprintf(stderr, "[extensa] prefix-cache disk warning: %s\n", derr.c_str());
@@ -827,12 +895,8 @@ int cmd_generate_qwen4(const std::string& model_dir,
                     }
                     if (hit_eos) break;
                 } else {
-                    if (!eng.forward_token(cur_tok, /*compute_logits=*/true, err)) {
+                    if (!eng.forward_token_and_sample(cur_tok, sp, generated, cur_tok, err, grammar_runner.get())) {
                         std::fprintf(stderr, "\ndecode error: %s\n", err.c_str());
-                        return 1;
-                    }
-                    if (!eng.sample_next(sp, generated, cur_tok, err, grammar_runner.get())) {
-                        std::fprintf(stderr, "\nsample error: %s\n", err.c_str());
                         return 1;
                     }
                     if (cur_tok == Qwen4A3BShape::kEosTokenId || cur_tok == Qwen4A3BShape::kEotTokenId) {
@@ -938,10 +1002,12 @@ int cmd_generate_qwen4(const std::string& model_dir,
 int cmd_dump_logits_qwen4(const std::string& model_dir,
                           const std::string& lora_dir,
                           float lora_scale,
+                          bool lora_allow_unapplied,
                           const std::string& prompt,
                           const std::vector<int32_t>& pretokenized_ids,
                           const std::string& out_path,
                           uint64_t rows_from,
+                          uint32_t prefill_stride,
                           uint32_t ctx_tokens,
                           bool q4_kv,
                           bool direct_ple,
@@ -971,34 +1037,63 @@ int cmd_dump_logits_qwen4(const std::string& model_dir,
                      static_cast<unsigned long long>(rows_from), ids.size());
         return 2;
     }
+    if (prefill_stride > ids.size() - rows_from) {
+        std::fprintf(stderr, "error: --prefill-stride leaves no rows after --rows-from\n");
+        return 2;
+    }
+    if (prefill_stride && ids.size() > UINT32_MAX) {
+        std::fprintf(stderr, "error: too many tokens for batched prefill\n");
+        return 2;
+    }
 
     Qwen4Weights w;
     w.expert_store = expert_store;
     w.q4_kv = q4_kv;
     w.lora_dir = lora_dir;
     w.lora_scale = lora_scale;
+    w.lora_allow_unapplied = lora_allow_unapplied;
     if (!w.load(model_dir, dev, ctx_tokens, direct_ple, err)) {
         std::fprintf(stderr, "load error: %s\n", err.c_str());
         return 1;
     }
     Qwen4Engine eng;
-    if (!eng.init(&w, ctx_tokens, err, nullptr, 64, ple_cache_mb, q4_kv)) {
+    if (!eng.init(&w, ctx_tokens, err, nullptr, 64, ple_cache_mb, q4_kv, /*direct_ple_explicit=*/direct_ple)) {
         std::fprintf(stderr, "engine init error: %s\n", err.c_str());
         return 1;
     }
     eng.set_deterministic_promotions(true);
+    // Repeatable fidelity gates: exact routed-MoE sums unless EXTENSA_DETERMINISTIC_PREFILL=0.
+    if (const char* e = std::getenv("EXTENSA_DETERMINISTIC_PREFILL"); !e || e[0] == '\0' || std::atoi(e) != 0) {
+        eng.set_deterministic_prefill(true);
+    }
     std::ofstream ofs(out_path, std::ios::binary | std::ios::trunc);
     if (!ofs) {
         std::fprintf(stderr, "cannot open --out %s\n", out_path.c_str());
         return 1;
     }
     std::vector<float> row;
-    for (size_t i = 0; i < ids.size(); ++i) {
-        if (!eng.forward_token(ids[i], /*compute_logits=*/true, err)) {
+    uint64_t prefill_gpu_total = 0, prefill_chunk_total = 0, prefill_pure_gpu = 0;
+    const size_t steps = prefill_stride ? (ids.size() - rows_from) / prefill_stride : ids.size();
+    for (size_t i = 0; i < steps; ++i) {
+        if (prefill_stride) {
+            // Call the cold path of prefill_cached directly, bypassing RAM and disk prefix lookups.
+            const auto count = static_cast<uint32_t>(rows_from + (i + 1) * prefill_stride);
+            const uint64_t gpu0 = eng.stats().prefill_gpu_tokens;
+            const uint64_t chunk0 = eng.stats().chunk_forward_tokens;
+            if (!eng.reset(err) || !eng.forward_batch(ids.data(), count, /*compute_last_logits=*/true, err)) {
+                std::fprintf(stderr, "prefill error at length %u: %s\n", count, err.c_str());
+                return 1;
+            }
+            const uint64_t gpu_d = eng.stats().prefill_gpu_tokens - gpu0;
+            const uint64_t chunk_d = eng.stats().chunk_forward_tokens - chunk0;
+            prefill_gpu_total += gpu_d;
+            prefill_chunk_total += chunk_d;
+            if (gpu_d == count && chunk_d == 0u) ++prefill_pure_gpu;
+        } else if (!eng.forward_token(ids[i], /*compute_logits=*/true, err)) {
             std::fprintf(stderr, "forward_token error at %zu: %s\n", i, err.c_str());
             return 1;
         }
-        if (i < rows_from) continue;  // the token still ran; only its row is not written
+        if (!prefill_stride && i < rows_from) continue;  // the token still ran; only its row is not written
         if (!eng.copy_logits_to_host(row, err)) {
             std::fprintf(stderr, "copy_logits error: %s\n", err.c_str());
             return 1;
@@ -1010,6 +1105,14 @@ int cmd_dump_logits_qwen4(const std::string& model_dir,
         std::fprintf(stderr, "write error on --out %s\n", out_path.c_str());
         return 1;
     }
+    if (prefill_stride) {
+        std::fprintf(stderr, "[extensa] dumped %zu prefill logit rows (%zu floats each, stride=%u, rows_from=%llu) to %s\n",
+                     steps, row.size(), prefill_stride, static_cast<unsigned long long>(rows_from), out_path.c_str());
+        std::fprintf(stderr, "[extensa] prefill coverage: %llu/%zu probes fully on GPU prefill; tokens gpu=%llu chunked=%llu\n",
+                     static_cast<unsigned long long>(prefill_pure_gpu), steps,
+                     static_cast<unsigned long long>(prefill_gpu_total), static_cast<unsigned long long>(prefill_chunk_total));
+        return 0;
+    }
     std::fprintf(stderr, "[extensa] dumped %zu logit rows (%zu floats each, rows %llu..%zu) to %s (slots=%u)\n",
                  ids.size() - static_cast<size_t>(rows_from), row.size(), static_cast<unsigned long long>(rows_from),
                  ids.size() - 1, out_path.c_str(), w.expert_cache_slots);
@@ -1019,6 +1122,7 @@ int cmd_dump_logits_qwen4(const std::string& model_dir,
 int cmd_serve_qwen4(const std::string& model_dir,
                     const std::string& lora_dir,
                     float lora_scale,
+                    bool lora_allow_unapplied,
                     const std::string& dflash_dir,
                     uint32_t spec_window,
                     bool spec_relaxed_set,
@@ -1031,6 +1135,7 @@ int cmd_serve_qwen4(const std::string& model_dir,
                     const std::string& api_key_file,
                     const std::string& cors_origin,
                     uint32_t idle_sleep_sec,
+                    bool lazy_start,
                     uint32_t sse_keepalive_ms,
                     float default_temp,
                     float default_top_p,
@@ -1071,7 +1176,8 @@ int cmd_serve_qwen4(const std::string& model_dir,
     std::string err;
     const bool use_fast_load = fast_load_env_enabled();
     std::unique_ptr<AsyncGpuWake> initial_gpu_wake;
-    if (use_fast_load) {
+    // --lazy-start: no device query or draft prefetch until the first request (0 MiB VRAM while idle).
+    if (server::serve_launch_initial_fast_load(use_fast_load, lazy_start)) {
         initial_gpu_wake = std::make_unique<AsyncGpuWake>();
         initial_gpu_wake->start(0);
         prefetch_dflash_async(dflash_dir);
@@ -1122,6 +1228,7 @@ int cmd_serve_qwen4(const std::string& model_dir,
         w->expert_store = expert_store;
         w->lora_dir = lora_dir;
         w->lora_scale = lora_scale;
+        w->lora_allow_unapplied = lora_allow_unapplied;
 
         if (use_fast_load) {
             std::unique_ptr<AsyncGpuWake> gpu_wake = std::move(initial_gpu_wake);
@@ -1152,15 +1259,7 @@ int cmd_serve_qwen4(const std::string& model_dir,
         }
         w->q4_kv = eff_q4_kv;
 
-        if (!dflash_dir.empty()) {
-            auto df = std::make_unique<DFlash2Drafter>();
-            std::fprintf(stderr, "[extensa] loading DFlash2 drafter from %s...\n", dflash_dir.c_str());
-            if (!df->load(dflash_dir, werr)) return nullptr;
-            df->set_shadow_tokenizer(&tok);
-            std::fprintf(stderr, "[extensa] dflash2 ready: %.1f MiB VRAM (loaded in %.2fs)\n",
-                         static_cast<double>(df->vram_bytes()) / (1024.0 * 1024.0), df->load_sec());
-            drafter = std::move(df);
-        }
+        drafter = load_optional_drafter(dflash_dir, tok);
 
         std::fprintf(stderr, "[extensa] loading %s for OpenAI server (ctx=%u)...\n", model_dir.c_str(), ctx_tokens);
         if (!w->load(model_dir, dev, ctx_tokens, direct_ple, werr, /*extra_vram_reserve_bytes=*/0ull, /*defer_expert_cache=*/true)) {
@@ -1168,8 +1267,8 @@ int cmd_serve_qwen4(const std::string& model_dir,
             return nullptr;
         }
         auto eng = std::make_unique<Qwen4Engine>();
-        if (!eng->init(w.get(), ctx_tokens, werr, (drafter && drafter->is_loaded()) ? drafter.get() : nullptr,
-                       vram_headroom_mib, ple_cache_mb, eff_q4_kv)) {
+        if (!eng->init(w.get(), ctx_tokens, werr, drafter.get(),
+                       vram_headroom_mib, ple_cache_mb, eff_q4_kv, /*direct_ple_explicit=*/direct_ple)) {
             eng.reset();  // Engine references weights and drafter, even on partial init.
             w.reset();
             drafter.reset();
@@ -1182,7 +1281,7 @@ int cmd_serve_qwen4(const std::string& model_dir,
         if (prefix_cache_opts.enabled()) {
             const uint32_t dense_pol_bits = dense_packing_fingerprint_bits(dev, dense_bf16);
             const uint64_t disk_fp = compute_model_fingerprint("qwen4_moe", model_dir, lora_dir, lora_scale,
-                                                               dflash_dir, dense_bf16, dense_pol_bits);
+                                                               drafter ? dflash_dir : "", dense_bf16, dense_pol_bits);
             std::string derr;
             if (!eng->configure_disk_prefix_cache(prefix_cache_opts, disk_fp, derr)) {
                 std::fprintf(stderr, "[extensa] prefix-cache disk warning: %s\n", derr.c_str());
@@ -1210,6 +1309,14 @@ int cmd_serve_qwen4(const std::string& model_dir,
         weights = std::move(w);
         engine = std::move(eng);
         facade = server::bind_serve_engine(engine.get());
+        server::set_decode_step_hook(engine.get(),
+                                     [](void* p, int32_t token, const SamplingParams& sp,
+                                        const std::vector<int32_t>& recent, int32_t& out, std::string& derr,
+                                        const server::JsonGrammarRunner* grammar,
+                                        server::ToolChoiceRunner* tool_choice) -> bool {
+                                         return static_cast<Qwen4Engine*>(p)->forward_token_and_sample(
+                                             token, sp, recent, out, derr, grammar, tool_choice);
+                                     });
         const auto& store = weights->pinned_experts;
         if (store.capacity()) facade.host_pin_ratio = double(store.pinned_bytes()) / store.capacity();
         facade.validate_image_fn = [](const void*, server::RawImagePayload& img, std::string& derr) -> bool {
@@ -1269,16 +1376,15 @@ int cmd_serve_qwen4(const std::string& model_dir,
         return false;
     };
     auto wake_up = [&](std::string& werr) -> server::ServeEngine* {
-        auto* result = load_engine(werr);
-        // All local owners (including the GPU wake thread) must unwind before reset.
-        if (!result && idle_sleep_sec) {
-            sleeping.clear();
-            drafter.reset();
-            teardown_pending = !reset_context();
-        } else if (result) {
-            teardown_pending = false;
-        }
-        return result;
+        // All local owners (including the GPU wake thread) unwind inside load_engine before cleanup.
+        return server::serve_wake_attempt(
+            load_engine, reset_context,
+            [&]() {
+                sleeping.clear();
+                drafter.reset();
+                return reset_context();
+            },
+            idle_sleep_sec, lazy_start, teardown_pending, werr);
     };
 
     auto flush_before_teardown = [&]() {
@@ -1300,6 +1406,7 @@ int cmd_serve_qwen4(const std::string& model_dir,
         if (engine || weights || drafter) {
             flush_before_teardown();
             std::fprintf(stderr, "[extensa] idle-sleep triggered: releasing VRAM...\n");
+            server::set_decode_step_hook(nullptr, nullptr);
             facade = server::ServeEngine{};
             engine.reset();
             drafter.reset();
@@ -1319,7 +1426,9 @@ int cmd_serve_qwen4(const std::string& model_dir,
         return true;
     };
 
-    if (!wake_up(err)) {
+    if (lazy_start) {
+        std::fprintf(stderr, "[extensa] lazy start: model loads on the first inference request (0 MiB VRAM until then)\n");
+    } else if (!wake_up(err)) {
         std::fprintf(stderr, "startup load error: %s\n", err.c_str());
         return 1;
     }
@@ -1356,6 +1465,7 @@ int cmd_serve_qwen4(const std::string& model_dir,
         std::fprintf(stderr, "server error: %s\n", err.c_str());
     }
     flush_before_teardown();
+    server::set_decode_step_hook(nullptr, nullptr);
     facade = server::ServeEngine{};
     engine.reset();
     drafter.reset();
@@ -1364,450 +1474,6 @@ int cmd_serve_qwen4(const std::string& model_dir,
 }
 
 #endif  // EXTENSA_MODEL_QWEN4_MOE
-
-#ifdef EXTENSA_MODEL_INKLING2_MINI
-
-int cmd_inspect_inkling2(const std::string& model_dir, uint32_t ctx_tokens) {
-    using namespace extensa;
-    using namespace extensa::models::inkling2_mini;
-
-    std::string err;
-    Inkling2Config cfg;
-    if (!load_config(model_dir, cfg, err)) {
-        std::fprintf(stderr, "error: %s\n", err.c_str());
-        return 1;
-    }
-    std::string mismatch;
-    if (!cfg.matches_mini_shape(mismatch)) {
-        std::fprintf(stderr, "error: shape mismatch: %s\n", mismatch.c_str());
-        return 1;
-    }
-
-    SafeTensorsArchive ar;
-    if (!ar.open(model_dir, err)) {
-        std::fprintf(stderr, "error: %s\n", err.c_str());
-        return 1;
-    }
-
-    DeviceInfo dev{};
-    if (!query_device_info(0, dev, err)) {
-        std::fprintf(stderr, "error: %s\n", err.c_str());
-        return 1;
-    }
-
-    std::printf("Model directory: %s\n", model_dir.c_str());
-    std::printf("Architecture:    %s (%u physical layers -> %u visits: %u local SWA + %u global, H=%u, E=%u top-%u, V=%u)\n",
-                cfg.model_type.c_str(), cfg.num_hidden_layers, Inkling2MiniShape::kNumVisits,
-                Inkling2MiniShape::kNumLocalVisits, Inkling2MiniShape::kNumGlobalVisits,
-                cfg.hidden_size, cfg.n_routed_experts, cfg.num_experts_per_tok, cfg.unpadded_vocab_size);
-    std::printf("Safetensors:     %zu shards, %zu tensors, %.2f GiB total\n",
-                ar.shards().size(), ar.tensors().size(),
-                static_cast<double>(ar.total_tensor_bytes()) / (1024.0 * 1024.0 * 1024.0));
-
-    auto plan = compute_memory_plan(cfg, dev, ctx_tokens);
-    print_memory_plan(plan, dev);
-    return 0;
-}
-
-int cmd_load_test_inkling2(const std::string& model_dir, uint32_t ctx_tokens) {
-    using namespace extensa;
-    using namespace extensa::models::inkling2_mini;
-
-    std::string err;
-    DeviceInfo dev{};
-    if (!query_device_info(0, dev, err)) {
-        std::fprintf(stderr, "error: %s\n", err.c_str());
-        return 1;
-    }
-    const uint64_t free_before = dev.vram_free_bytes;
-
-    Inkling2Weights w;
-    if (!w.load(model_dir, dev, ctx_tokens, err, /*defer_expert_cache=*/true)) {
-        std::fprintf(stderr, "error: %s\n", err.c_str());
-        return 1;
-    }
-    Inkling2Engine eng;
-    if (!eng.init(&w, ctx_tokens, err)) {
-        std::fprintf(stderr, "engine init error: %s\n", err.c_str());
-        return 1;
-    }
-
-    uint64_t free_after = 0, total_after = 0;
-    if (!query_vram_usage(free_after, total_after, err)) {
-        std::fprintf(stderr, "error: %s\n", err.c_str());
-        return 1;
-    }
-
-    auto gib = [](uint64_t b) { return static_cast<double>(b) / (1024.0 * 1024.0 * 1024.0); };
-    std::printf("\n=== Extensa Inkling-2-Mini Real-Model Load Verified ===\n");
-    std::printf("  Dense NVFP4 VRAM:       %.2f / %.2f GiB used (loaded & quantized in %.2fs)\n",
-                gib(w.dense_vram.used()), gib(w.dense_vram.capacity()), w.dense_load_sec);
-    std::printf("  Host NVFP4 Experts:     %.2f GiB (3,072 slots packed in %.2fs, pinned=%s)\n",
-                gib(w.pinned_experts.capacity()), w.experts_load_sec,
-                w.pinned_experts.is_pinned() ? "yes" : "pageable-safe");
-    std::printf("  VRAM Expert Cache:      %u / %u slots (%.2f GiB, loop core pre-warmed)\n",
-                w.expert_cache_slots, Inkling2MiniShape::kTotalExperts, gib(w.expert_cache_vram.capacity()));
-    std::printf("  Live VRAM free:         %.2f GiB -> %.2f GiB (delta %.2f GiB)\n",
-                gib(free_before), gib(free_after),
-                gib(free_before > free_after ? free_before - free_after : 0));
-    return 0;
-}
-
-int cmd_generate_inkling2(const std::string& model_dir,
-                          const std::string& prompt,
-                          const std::vector<int32_t>& pretokenized_ids,
-                          const std::string& effort,
-                          uint32_t ctx_tokens,
-                          uint32_t max_tokens,
-                          float temperature,
-                          float top_p,
-                          int32_t top_k,
-                          float rep_penalty,
-                          uint64_t seed,
-                          bool raw_prompt,
-                          uint64_t vram_headroom_mib,
-                          bool json_object_mode,
-                          const std::string& json_schema_file) {
-    using namespace extensa;
-    using namespace extensa::models::inkling2_mini;
-
-    std::string err;
-    DeviceInfo dev{};
-    if (!query_device_info(0, dev, err)) {
-        std::fprintf(stderr, "error: %s\n", err.c_str());
-        return 1;
-    }
-
-    tokenizer::TiktokenTokenizer tok;
-    if (!tok.load(model_dir, err)) {
-        std::fprintf(stderr, "tokenizer error: %s\n", err.c_str());
-        return 1;
-    }
-
-    std::vector<int32_t> prompt_ids;
-    if (!pretokenized_ids.empty()) {
-        prompt_ids = pretokenized_ids;
-    } else if (raw_prompt) {
-        prompt_ids = tok.encode(prompt, /*allow_special=*/true);
-    } else {
-        std::vector<tokenizer::ChatMessage> msgs = {{"user", prompt, ""}};
-        tokenizer::ChatOptions opts;
-        opts.reasoning_effort = effort;
-        prompt_ids = tok.encode_chat(msgs, opts);
-    }
-    if (prompt_ids.empty()) {
-        std::fprintf(stderr, "error: prompt encoded to 0 tokens\n");
-        return 1;
-    }
-
-    std::fprintf(stderr, "[extensa] loading Inkling-2-Mini from %s (ctx=%u, prompt=%zu tok)...\n",
-                 model_dir.c_str(), ctx_tokens, prompt_ids.size());
-    Inkling2Weights w;
-    if (!w.load(model_dir, dev, ctx_tokens, err, /*defer_expert_cache=*/true)) {
-        std::fprintf(stderr, "load error: %s\n", err.c_str());
-        return 1;
-    }
-    Inkling2Engine eng;
-    if (!eng.init(&w, ctx_tokens, err, vram_headroom_mib)) {
-        std::fprintf(stderr, "engine init error: %s\n", err.c_str());
-        return 1;
-    }
-    std::fprintf(stderr, "[extensa] ready: dense=%.2fs, experts=%.2fs, vram_cache=%u/%u slots\n",
-                 w.dense_load_sec, w.experts_load_sec, w.expert_cache_slots, Inkling2MiniShape::kTotalExperts);
-
-    eng.reset_stats();
-    const auto t_pf0 = std::chrono::steady_clock::now();
-    if (!eng.forward_batch(prompt_ids.data(), static_cast<uint32_t>(prompt_ids.size()), /*compute_last_logits=*/true, err)) {
-        std::fprintf(stderr, "prefill error: %s\n", err.c_str());
-        return 1;
-    }
-    const double pf_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pf0).count();
-    const auto pf_stats = eng.stats();
-    std::fprintf(stderr, "[extensa] prefill: %zu tok in %.2fs (%.1f tok/s, cache hit %.1f%%)\n",
-                 prompt_ids.size(), pf_sec, prompt_ids.size() / std::max(pf_sec, 1e-6),
-                 100.0 * pf_stats.expert_cache_hits /
-                     std::max<uint64_t>(1, pf_stats.expert_cache_hits + pf_stats.expert_cache_misses));
-
-    eng.reset_stats();
-    SamplingParams sp;
-    sp.temperature = temperature;
-    sp.top_p = top_p;
-    sp.top_k = top_k;
-    sp.repetition_penalty = rep_penalty;
-    sp.seed = seed;
-    std::vector<int32_t> generated;
-    generated.reserve(max_tokens);
-
-    std::unique_ptr<server::JsonGrammarRunner> grammar_runner;
-    if (json_object_mode || !json_schema_file.empty()) {
-        if (!json_schema_file.empty()) {
-            std::ifstream ifs(json_schema_file, std::ios::binary);
-            if (!ifs) {
-                std::fprintf(stderr, "cannot open --json-schema: %s\n", json_schema_file.c_str());
-                return 1;
-            }
-            const std::string txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-            const auto parsed = json::parse(txt);
-            if (!parsed.ok || !parsed.value.is_object()) {
-                std::fprintf(stderr, "invalid JSON in --json-schema: %s\n", json_schema_file.c_str());
-                return 1;
-            }
-            server::JsonSchemaGrammar gram;
-            if (!server::JsonSchemaGrammar::from_json_schema(parsed.value, gram, err)) {
-                std::fprintf(stderr, "invalid JSON schema: %s\n", err.c_str());
-                return 1;
-            }
-            grammar_runner = std::make_unique<server::JsonGrammarRunner>(
-                std::move(gram), &tok, Inkling2MiniShape::kEosTokenId, Inkling2MiniShape::kEotTokenId);
-        } else {
-            grammar_runner = std::make_unique<server::JsonGrammarRunner>(
-                server::JsonSchemaGrammar::make_json_object(), &tok,
-                Inkling2MiniShape::kEosTokenId, Inkling2MiniShape::kEotTokenId);
-        }
-        const int32_t content_txt_id = tok.special_id("<|content_text|>");
-        if (!raw_prompt && content_txt_id >= 0) {
-            grammar_runner->set_activate_after(content_txt_id);
-        }
-    }
-
-    auto emit_tok = [&](int32_t tid) {
-        generated.push_back(tid);
-        if (grammar_runner) (void) grammar_runner->accept_token(tid);
-        const std::string piece = tok.decode_token(tid);
-        std::fwrite(piece.data(), 1, piece.size(), stdout);
-        std::fflush(stdout);
-    };
-
-    const auto t_dec0 = std::chrono::steady_clock::now();
-    if (max_tokens > 0) {
-        int32_t cur_tok = -1;
-        if (!eng.sample_next(sp, generated, cur_tok, err, grammar_runner.get())) {
-            std::fprintf(stderr, "\nsample error: %s\n", err.c_str());
-            return 1;
-        }
-        if (cur_tok != Inkling2MiniShape::kEosTokenId && cur_tok != Inkling2MiniShape::kEotTokenId) {
-            emit_tok(cur_tok);
-            while (generated.size() < max_tokens) {
-                if (!eng.forward_token(cur_tok, /*compute_logits=*/true, err)) {
-                    std::fprintf(stderr, "\ndecode error: %s\n", err.c_str());
-                    return 1;
-                }
-                if (!eng.sample_next(sp, generated, cur_tok, err, grammar_runner.get())) {
-                    std::fprintf(stderr, "\nsample error: %s\n", err.c_str());
-                    return 1;
-                }
-                if (cur_tok == Inkling2MiniShape::kEosTokenId || cur_tok == Inkling2MiniShape::kEotTokenId) {
-                    break;
-                }
-                emit_tok(cur_tok);
-            }
-        }
-    }
-    std::printf("\n");
-    const double dec_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dec0).count();
-    const auto ds = eng.stats();
-    const double hit_pct = 100.0 * ds.expert_cache_hits /
-                           std::max<uint64_t>(1, ds.expert_cache_hits + ds.expert_cache_misses);
-    std::fprintf(stderr,
-                 "[extensa] decode: %zu tok in %.2fs (%.2f tok/s | cache hit %.1f%% | miss_cpu %.1fms)\n",
-                 generated.size(), dec_sec, generated.size() / std::max(dec_sec, 1e-6),
-                 hit_pct, ds.miss_cpu_ms);
-    return 0;
-}
-
-int cmd_dump_logits_inkling2(const std::string& model_dir,
-                             const std::string& prompt,
-                             const std::vector<int32_t>& pretokenized_ids,
-                             const std::string& out_path,
-                             uint64_t rows_from,
-                             uint32_t ctx_tokens) {
-    using namespace extensa;
-    using namespace extensa::models::inkling2_mini;
-
-    std::string err;
-    DeviceInfo dev{};
-    if (!query_device_info(0, dev, err)) {
-        std::fprintf(stderr, "error: %s\n", err.c_str());
-        return 1;
-    }
-    tokenizer::TiktokenTokenizer tok;
-    if (!tok.load(model_dir, err)) {
-        std::fprintf(stderr, "tokenizer error: %s\n", err.c_str());
-        return 1;
-    }
-    std::vector<int32_t> ids = !pretokenized_ids.empty() ? pretokenized_ids : tok.encode(prompt, /*allow_special=*/true);
-    if (ids.empty()) {
-        std::fprintf(stderr, "error: 0 tokens\n");
-        return 1;
-    }
-    if (rows_from >= ids.size()) {
-        std::fprintf(stderr, "error: --rows-from %llu leaves no rows (prompt has %zu tokens)\n",
-                     static_cast<unsigned long long>(rows_from), ids.size());
-        return 2;
-    }
-
-    Inkling2Weights w;
-    if (!w.load(model_dir, dev, ctx_tokens, err, /*defer_expert_cache=*/true)) {
-        std::fprintf(stderr, "load error: %s\n", err.c_str());
-        return 1;
-    }
-    Inkling2Engine eng;
-    if (!eng.init(&w, ctx_tokens, err)) {
-        std::fprintf(stderr, "engine init error: %s\n", err.c_str());
-        return 1;
-    }
-    std::ofstream ofs(out_path, std::ios::binary | std::ios::trunc);
-    if (!ofs) {
-        std::fprintf(stderr, "cannot open --out %s\n", out_path.c_str());
-        return 1;
-    }
-    std::vector<float> row;
-    for (size_t i = 0; i < ids.size(); ++i) {
-        if (!eng.forward_token(ids[i], /*compute_logits=*/true, err)) {
-            std::fprintf(stderr, "forward_token error at %zu: %s\n", i, err.c_str());
-            return 1;
-        }
-        if (i < rows_from) continue;  // the token still ran; only its row is not written
-        if (!eng.copy_logits_to_host(row, err)) {
-            std::fprintf(stderr, "copy_logits error: %s\n", err.c_str());
-            return 1;
-        }
-        ofs.write(reinterpret_cast<const char*>(row.data()), static_cast<std::streamsize>(row.size() * sizeof(float)));
-    }
-    ofs.flush();
-    if (!ofs) {
-        std::fprintf(stderr, "write error on --out %s\n", out_path.c_str());
-        return 1;
-    }
-    std::fprintf(stderr, "[extensa] dumped %zu logit rows (%zu floats each, rows %llu..%zu) to %s (slots=%u)\n",
-                 ids.size() - static_cast<size_t>(rows_from), row.size(), static_cast<unsigned long long>(rows_from),
-                 ids.size() - 1, out_path.c_str(), w.expert_cache_slots);
-    return 0;
-}
-
-int cmd_serve_inkling2(const std::string& model_dir,
-                       const std::string& host,
-                       uint16_t port,
-                       const std::string& model_name,
-                       const std::string& api_key_file,
-                       const std::string& cors_origin,
-                       uint32_t idle_sleep_sec,
-                       uint32_t sse_keepalive_ms,
-                       float default_temp,
-                       float default_top_p,
-                       int32_t default_top_k,
-                       const std::string& effort,
-                       uint32_t ctx_tokens,
-                       uint64_t vram_headroom_mib) {
-    using namespace extensa;
-    using namespace extensa::models::inkling2_mini;
-
-    std::string err;
-    std::vector<std::string> api_keys;
-    if (!api_key_file.empty()) {
-        if (!load_api_key_file(api_key_file, api_keys, err)) {
-            std::fprintf(stderr, "error: %s\n", err.c_str());
-            return 1;
-        }
-    }
-
-    tokenizer::TiktokenTokenizer tok;
-    if (!tok.load(model_dir, err)) {
-        std::fprintf(stderr, "tokenizer error: %s\n", err.c_str());
-        return 1;
-    }
-
-    std::unique_ptr<Inkling2Weights> weights;
-    std::unique_ptr<Inkling2Engine> engine;
-    server::ServeEngine facade;
-
-    bool teardown_pending = false;
-    auto wake_up = [&](std::string& werr) -> server::ServeEngine* {
-        if (engine) return &facade;
-        DeviceInfo dev{};
-        if (!query_device_info(0, dev, werr)) return nullptr;
-
-        std::fprintf(stderr, "[extensa] loading Inkling-2-Mini from %s for OpenAI server (ctx=%u)...\n",
-                     model_dir.c_str(), ctx_tokens);
-        auto w = std::make_unique<Inkling2Weights>();
-        if (!w->load(model_dir, dev, ctx_tokens, werr, /*defer_expert_cache=*/true)) {
-            return nullptr;
-        }
-        auto eng = std::make_unique<Inkling2Engine>();
-        if (!eng->init(w.get(), ctx_tokens, werr, vram_headroom_mib)) {
-            w.reset();
-            return nullptr;
-        }
-        std::fprintf(stderr, "[extensa] ready: dense=%.2fs, experts=%.2fs, vram_cache=%u/%u slots\n",
-                     w->dense_load_sec, w->experts_load_sec, w->expert_cache_slots, Inkling2MiniShape::kTotalExperts);
-        weights = std::move(w);
-        engine = std::move(eng);
-        facade = server::bind_serve_engine(engine.get());
-        const auto& store = weights->pinned_experts;
-        if (store.capacity()) facade.host_pin_ratio = double(store.pinned_bytes()) / store.capacity();
-        teardown_pending = false;
-        return &facade;
-    };
-
-    auto sleep_now = [&]() -> bool {
-        if (!engine && !weights && !teardown_pending) return true;
-        if (engine || weights) {
-            std::fprintf(stderr, "[extensa] idle-sleep triggered: releasing VRAM & host expert RAM...\n");
-            facade = server::ServeEngine{};
-            engine.reset();
-            weights.reset();
-        }
-        if (!cuda_device_reset()) {
-            teardown_pending = true;
-            std::fprintf(stderr, "[extensa] CUDA teardown failed; keeping GPU bookkeeping intact\n");
-            return false;
-        }
-        ops::q6_clear_bitplane_registry(/*free_device_mem=*/false);
-        ops::reset_sm61_q8_scratch_state(/*free_device_mem=*/false);
-        teardown_pending = false;
-        std::fprintf(stderr, "[extensa] sleeping (0 MiB VRAM); listening for next request.\n");
-        return true;
-    };
-
-    if (!wake_up(err)) {
-        std::fprintf(stderr, "startup load error: %s\n", err.c_str());
-        return 1;
-    }
-
-    server::ServerConfig scfg;
-    scfg.host = host;
-    scfg.port = port;
-    scfg.model_id = model_name;
-    scfg.default_effort = effort;
-    scfg.max_ctx = ctx_tokens;
-    scfg.idle_sleep_sec = idle_sleep_sec;
-    scfg.sse_keepalive_ms = sse_keepalive_ms;
-    scfg.default_temperature = default_temp;
-    scfg.default_top_p = default_top_p;
-    scfg.default_top_k = default_top_k;
-    scfg.api_keys = std::move(api_keys);
-    scfg.cors_origin = cors_origin;
-
-    server::ServerHooks hooks;
-    hooks.ensure_awake = wake_up;
-    hooks.sleep_now = sleep_now;
-    hooks.is_awake = [&]() { return engine != nullptr; };
-    hooks.peek_engine = [&]() -> server::ServeEngine* { return engine ? &facade : nullptr; };
-
-    const int rc = server::run_openai_server(hooks, tok, scfg, err);
-    server::secure_wipe_string(scfg.api_key);
-    for (auto& k : scfg.api_keys) server::secure_wipe_string(k);
-    scfg.api_keys.clear();
-    if (rc != 0 && !err.empty()) {
-        std::fprintf(stderr, "server error: %s\n", err.c_str());
-    }
-    facade = server::ServeEngine{};
-    engine.reset();
-    weights.reset();
-    return rc;
-}
-
-#endif  // EXTENSA_MODEL_INKLING2_MINI
 
 }  // namespace
 
@@ -1821,6 +1487,10 @@ int main(int argc, char** argv) {
         }
         if (a1 == "-v" || a1 == "--version" || a1 == "version") {
             std::printf("extensa %s [models=%s]\n", kExtensaVersion, compiled_models_list().c_str());
+            return 0;
+        }
+        if (a1 == "doctor" && argc == 2) {
+            print_doctor();
             return 0;
         }
         if (a1 == "setup") {
@@ -1855,6 +1525,7 @@ int main(int argc, char** argv) {
     std::string out_path;
     std::string lora_dir;
     float lora_scale = 1.0f;
+    bool lora_allow_unapplied = false;
     std::string dflash_dir;
     uint32_t spec_window = 8;
     bool spec_relaxed_set = false;
@@ -1862,6 +1533,7 @@ int main(int argc, char** argv) {
     float spec_relaxed_entropy = 1.2f;
     bool deterministic_promotions = false;
     uint64_t rows_from = 0;
+    uint32_t prefill_stride = 0;
     std::string expert_profile;
     std::string effort = "low";
     std::string host = "127.0.0.1";
@@ -1870,9 +1542,11 @@ int main(int argc, char** argv) {
     std::string api_key_file;
     std::string cors_origin;
     uint32_t idle_sleep_sec = 0;
+    bool lazy_start = false;
     uint32_t sse_keepalive_ms = 15000;  // ServerConfig default; 0 disables
     bool sse_keepalive_set = false;
     bool direct_ple = true;
+    bool ple_mode_explicit = false;  // --buffered-ple / --direct-ple override the high-RAM auto policy
     bool q4_kv = false;
     bool kv_mode_explicit = false;
     bool raw_prompt = false;
@@ -1885,7 +1559,6 @@ int main(int argc, char** argv) {
     std::string expert_store_path;
     std::string prefix_cache_dir;
     std::string prefix_cache_disk_mib;
-    bool headroom_set = false;
 
     for (int i = 3; i < argc; ++i) {
         const std::string a = argv[i];
@@ -1910,6 +1583,8 @@ int main(int argc, char** argv) {
             out_path = argv[++i];
         } else if (a == "--lora" && i + 1 < argc) {
             lora_dir = argv[++i];
+        } else if (a == "--lora-allow-unapplied") {
+            lora_allow_unapplied = true;
         } else if (a == "--lora-scale" && i + 1 < argc) {
             if (!parse_f32_cli(argv[++i], lora_scale)) {
                 std::fprintf(stderr, "invalid --lora-scale (must be finite)\n");
@@ -1945,6 +1620,11 @@ int main(int argc, char** argv) {
 #endif
         } else if (a == "--deterministic-promotions") {
             deterministic_promotions = true;
+        } else if (a == "--prefill-stride" && i + 1 < argc) {
+            if (!parse_u32_cli(argv[++i], prefill_stride, 1u)) {
+                std::fprintf(stderr, "invalid --prefill-stride (expected positive integer)\n");
+                return 2;
+            }
         } else if (a == "--rows-from" && i + 1 < argc) {
             if (!parse_u64_cli(argv[++i], rows_from)) {
                 std::fprintf(stderr, "invalid --rows-from (expected unsigned integer row index)\n");
@@ -2008,6 +1688,8 @@ int main(int argc, char** argv) {
             api_key_file = argv[++i];
         } else if (a == "--cors-origin" && i + 1 < argc) {
             cors_origin = argv[++i];
+        } else if (a == "--lazy-start") {
+            lazy_start = true;
         } else if (a == "--idle-sleep" && i + 1 < argc) {
             if (!parse_u32_cli(argv[++i], idle_sleep_sec, 0u, UINT32_MAX)) {
                 std::fprintf(stderr, "invalid --idle-sleep (expected unsigned integer seconds)\n");
@@ -2024,7 +1706,6 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "invalid --vram-headroom (expected unsigned integer MiB)\n");
                 return 2;
             }
-            headroom_set = true;
         } else if (a == "--ple-cache-mb" && i + 1 < argc) {
             uint32_t v = 0;
             if (!parse_u32_cli(argv[++i], v, 1u, UINT32_MAX)) {
@@ -2057,6 +1738,10 @@ int main(int argc, char** argv) {
             }
         } else if (a == "--buffered-ple") {
             direct_ple = false;
+            ple_mode_explicit = true;
+        } else if (a == "--direct-ple") {
+            direct_ple = true;
+            ple_mode_explicit = true;
         } else if (a == "--raw") {
             raw_prompt = true;
         } else if (a == "--profile") {
@@ -2071,12 +1756,24 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (lora_allow_unapplied && lora_dir.empty()) {
+        std::fprintf(stderr, "error: --lora-allow-unapplied requires --lora <dir>\n");
+        return 2;
+    }
     if (deterministic_promotions && cmd != "generate") {
         std::fprintf(stderr, "error: --deterministic-promotions is only valid for generate\n");
         return 2;
     }
+    if (lazy_start && cmd != "serve") {
+        std::fprintf(stderr, "error: --lazy-start is only valid for serve\n");
+        return 2;
+    }
     if (sse_keepalive_set && cmd != "serve") {
         std::fprintf(stderr, "error: --sse-keepalive-ms is only valid for serve\n");
+        return 2;
+    }
+    if (prefill_stride != 0 && cmd != "dump-logits") {
+        std::fprintf(stderr, "error: --prefill-stride is only valid for dump-logits\n");
         return 2;
     }
     if (rows_from != 0 && cmd != "dump-logits") {
@@ -2134,13 +1831,11 @@ int main(int argc, char** argv) {
     (void) deterministic_promotions;
     (void) expert_profile;
     (void) direct_ple;
+    (void) ple_mode_explicit;
     (void) q4_kv;
     (void) kv_mode_explicit;
     (void) profile;
     (void) ple_cache_mb;
-#endif
-#ifndef EXTENSA_MODEL_INKLING2_MINI
-    (void) headroom_set;
 #endif
     extensa::ExpertStoreOptions expert_store;
     {
@@ -2203,14 +1898,28 @@ int main(int argc, char** argv) {
     if (arch == ModelArch::Qwen4Moe) {
 #ifdef EXTENSA_MODEL_QWEN4_MOE
         const std::string eff_name = model_name.empty() ? "qwen4-35b-a3b" : model_name;
+        // High-RAM auto policy: buffered PLE reads. Never for inspect (no PLE I/O) or dump-logits (KLD gold stays on
+        // the deterministic O_DIRECT path with the default row cache).
+        if (!ple_mode_explicit && cmd != "inspect" && cmd != "dump-logits" &&
+            extensa::models::qwen4_moe::high_ram_ple_host(expert_store.mode == extensa::ExpertStoreMode::Mmap)) {
+            direct_ple = false;
+            const bool auto_cache = (ple_cache_mb == 0u) && (std::getenv("EXTENSA_PLE_CACHE_MB") == nullptr);
+#ifndef _WIN32
+            std::fprintf(stderr, "[extensa] PLE: buffered page-cache reads%s (>= 48 GiB RAM auto policy; "
+                                 "--direct-ple forces O_DIRECT)\n", auto_cache ? " + 256 MiB row cache" : "");
+#else
+            std::fprintf(stderr, "[extensa] PLE: buffered page-cache reads%s (>= 48 GiB RAM auto policy; "
+                                 "--direct-ple forces unbuffered reads)\n", auto_cache ? " + 256 MiB row cache" : "");
+#endif
+        }
         if (cmd == "inspect") return cmd_inspect_qwen4(model_dir, ctx_tokens, q4_kv);
-        if (cmd == "load-test") return cmd_load_test_qwen4(model_dir, lora_dir, lora_scale, ctx_tokens, q4_kv, direct_ple, expert_store);
+        if (cmd == "load-test") return cmd_load_test_qwen4(model_dir, lora_dir, lora_scale, lora_allow_unapplied, ctx_tokens, q4_kv, direct_ple, expert_store);
         if (cmd == "generate") {
             if (prompt.empty() && pretokenized_ids.empty() && image_paths.empty()) {
                 std::fprintf(stderr, "generate requires --prompt TEXT, --prompt-file PATH, --prompt-ids-file PATH, or --image PATH\n");
                 return 2;
             }
-            return cmd_generate_qwen4(model_dir, lora_dir, lora_scale, dflash_dir, spec_window,
+            return cmd_generate_qwen4(model_dir, lora_dir, lora_scale, lora_allow_unapplied, dflash_dir, spec_window,
                                       spec_relaxed_set, spec_relaxed_tau, spec_relaxed_entropy,
                                       expert_profile, deterministic_promotions, prompt,
                                       pretokenized_ids, image_paths, effort, ctx_tokens, q4_kv, kv_mode_explicit,
@@ -2223,15 +1932,15 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "dump-logits requires (--prompt|--prompt-file|--prompt-ids-file) and --out FILE.f32\n");
                 return 2;
             }
-            return cmd_dump_logits_qwen4(model_dir, lora_dir, lora_scale, prompt, pretokenized_ids, out_path,
-                                         rows_from, ctx_tokens, q4_kv, direct_ple, ple_cache_mb, expert_store);
+            return cmd_dump_logits_qwen4(model_dir, lora_dir, lora_scale, lora_allow_unapplied, prompt, pretokenized_ids, out_path,
+                                         rows_from, prefill_stride, ctx_tokens, q4_kv, direct_ple, ple_cache_mb, expert_store);
         }
         if (cmd == "serve") {
             const float serve_temp = temp_set ? temperature : 0.7f;
-            return cmd_serve_qwen4(model_dir, lora_dir, lora_scale, dflash_dir, spec_window,
+            return cmd_serve_qwen4(model_dir, lora_dir, lora_scale, lora_allow_unapplied, dflash_dir, spec_window,
                                    spec_relaxed_set, spec_relaxed_tau, spec_relaxed_entropy,
                                    expert_profile, host, port,
-                                   eff_name, api_key_file, cors_origin, idle_sleep_sec, sse_keepalive_ms, serve_temp, top_p, top_k, effort,
+                                   eff_name, api_key_file, cors_origin, idle_sleep_sec, lazy_start, sse_keepalive_ms, serve_temp, top_p, top_k, effort,
                                    ctx_tokens, q4_kv, kv_mode_explicit, direct_ple, vram_headroom_mib, ple_cache_mb,
                                    expert_store, prefix_cache_opts, prefix_cache_explicit);
         }
@@ -2239,68 +1948,6 @@ int main(int argc, char** argv) {
         std::fprintf(stderr,
                      "error: checkpoint '%s' is model_type='%s' (qwen4_moe), which was not compiled into this binary "
                      "(compiled models: %s). Rebuild with: python3 configure.py --models=qwen4_moe && ninja\n",
-                     model_dir.c_str(), raw_type.c_str(), compiled_models_list().c_str());
-        return 1;
-#endif
-    } else if (arch == ModelArch::Inkling2Mini) {
-        if (q4_kv) {
-            std::fprintf(stderr, "error: --kv-mode int4 is only implemented for qwen4_moe checkpoints\n");
-            return 2;
-        }
-        if (cmd != "inspect" && !lora_dir.empty()) {
-            std::fprintf(stderr, "error: --lora is only implemented for qwen4_moe checkpoints\n");
-            return 2;
-        }
-        if (cmd != "inspect" && expert_store.mode == extensa::ExpertStoreMode::Mmap) {
-            std::fprintf(stderr, "error: --expert-store mmap is only implemented for qwen4_moe checkpoints\n");
-            return 2;
-        }
-        if (cmd != "inspect" && prefix_cache_opts.enabled()) {
-            std::fprintf(stderr, "error: --prefix-cache-disk-mib is only implemented for qwen4_moe checkpoints\n");
-            return 2;
-        }
-        if (spec_relaxed_set) {
-            std::fprintf(stderr, "error: --spec-relaxed is only implemented for qwen4_moe checkpoints\n");
-            return 2;
-        }
-        if (deterministic_promotions) {
-            std::fprintf(stderr, "error: --deterministic-promotions is only implemented for qwen4_moe checkpoints\n");
-            return 2;
-        }
-#ifdef EXTENSA_MODEL_INKLING2_MINI
-        const std::string eff_name = model_name.empty() ? "inkling-2-mini" : model_name;
-        const uint64_t eff_headroom = headroom_set ? vram_headroom_mib : 128ull;
-        if (cmd == "inspect") return cmd_inspect_inkling2(model_dir, ctx_tokens);
-        if (cmd == "load-test") return cmd_load_test_inkling2(model_dir, ctx_tokens);
-        if (cmd == "generate") {
-            if (!image_paths.empty()) {
-                std::fprintf(stderr, "error: --image is not supported by inkling2_mini\n");
-                return 2;
-            }
-            if (prompt.empty() && pretokenized_ids.empty()) {
-                std::fprintf(stderr, "generate requires --prompt TEXT, --prompt-file PATH, or --prompt-ids-file PATH\n");
-                return 2;
-            }
-            return cmd_generate_inkling2(model_dir, prompt, pretokenized_ids, effort, ctx_tokens, max_tokens,
-                                         temperature, top_p, top_k, rep_penalty, seed, raw_prompt, eff_headroom,
-                                         json_object_mode, json_schema_file);
-        }
-        if (cmd == "dump-logits") {
-            if ((prompt.empty() && pretokenized_ids.empty()) || out_path.empty()) {
-                std::fprintf(stderr, "dump-logits requires (--prompt|--prompt-file|--prompt-ids-file) and --out FILE.f32\n");
-                return 2;
-            }
-            return cmd_dump_logits_inkling2(model_dir, prompt, pretokenized_ids, out_path, rows_from, ctx_tokens);
-        }
-        if (cmd == "serve") {
-            const float serve_temp = temp_set ? temperature : 0.7f;
-            return cmd_serve_inkling2(model_dir, host, port, eff_name, api_key_file, cors_origin, idle_sleep_sec,
-                                      sse_keepalive_ms, serve_temp, top_p, top_k, effort, ctx_tokens, eff_headroom);
-        }
-#else
-        std::fprintf(stderr,
-                     "error: checkpoint '%s' is model_type='%s' (inkling2_mini), which was not compiled into this binary "
-                     "(compiled models: %s). Rebuild with: python3 configure.py --models=inkling2_mini && ninja\n",
                      model_dir.c_str(), raw_type.c_str(), compiled_models_list().c_str());
         return 1;
 #endif

@@ -42,6 +42,35 @@ static_assert(sizeof(extensa::server::socket_t) == sizeof(SOCKET), "socket_t mus
 #endif
 
 namespace extensa::server {
+
+// Fused non-speculative decode step: forward `token` + sample the next token in one engine call (Qwen4:
+// forward_token_and_sample, which keeps greedy lm_head argmax inside the B=1 CUDA graph). ServeEngine has no
+// slot for it, so main.cpp registers it per bound engine ctx; run_generation() falls back to
+// forward_token() + sample_next() for any other engine.
+using DecodeStepFn = bool (*)(void* ctx, int32_t token, const SamplingParams& params,
+                              const std::vector<int32_t>& recent_tokens, int32_t& out_token, std::string& err,
+                              const JsonGrammarRunner* grammar, ToolChoiceRunner* tool_choice);
+void set_decode_step_hook(const void* ctx, DecodeStepFn fn);
+
+namespace {
+
+std::mutex g_decode_step_mu;
+const void* g_decode_step_ctx = nullptr;
+DecodeStepFn g_decode_step_fn = nullptr;
+
+DecodeStepFn decode_step_hook_for(const void* ctx) {
+    std::lock_guard<std::mutex> lk(g_decode_step_mu);
+    return (ctx != nullptr && ctx == g_decode_step_ctx) ? g_decode_step_fn : nullptr;
+}
+
+}  // namespace
+
+void set_decode_step_hook(const void* ctx, DecodeStepFn fn) {
+    std::lock_guard<std::mutex> lk(g_decode_step_mu);
+    g_decode_step_ctx = (fn != nullptr) ? ctx : nullptr;
+    g_decode_step_fn = (ctx != nullptr) ? fn : nullptr;
+}
+
 namespace {
 
 std::atomic<bool> g_stop{false};
@@ -255,7 +284,7 @@ void send_error_response(socket_t fd,
                          const char* status_text,
                          std::string_view err_type,
                          std::string_view msg,
-                         std::string_view cors_origin = {}) {
+                         std::string_view cors_origin) {
     if (anthropic_format) {
         send_json_response(fd, status, status_text, format_anthropic_error(err_type, msg), cors_origin);
     } else {
@@ -296,6 +325,35 @@ bool send_sse_chunk(socket_t fd, const std::string& json_payload) {
 bool send_sse_done(socket_t fd) {
     if (!send_chunked_frame(fd, "data: [DONE]\n\n")) return false;
     return send_chunked_eof(fd);
+}
+
+// A cold streaming request may have committed HTTP 200 before request validation.
+struct InferenceSocket {
+    socket_t fd;
+    bool sse_open{false};
+    bool responses{false};
+    operator socket_t() const { return fd; }
+};
+
+void send_error_response(InferenceSocket client, bool anthropic, int status, const char* status_text,
+                         std::string_view type, std::string_view msg, std::string_view cors_origin) {
+    if (!client.sse_open) {
+        send_error_response(client.fd, anthropic, status, status_text, type, msg, cors_origin);
+        return;
+    }
+    if (anthropic) {
+        send_chunked_frame(client, "event: error\ndata: " + format_anthropic_error(type, msg) + "\n\n");
+    } else if (client.responses) {
+        send_chunked_frame(client, "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":"
+                                   "{\"object\":\"response\",\"status\":\"failed\",\"error\":{\"code\":\"" +
+                                   json_escape(type) + "\",\"message\":\"" + json_escape(msg) + "\"}}}\n\n");
+    } else {
+        send_sse_chunk(client, "{\"error\":{\"message\":\"" + json_escape(msg) +
+                               "\",\"type\":\"" + json_escape(type) + "\"}}");
+        send_sse_done(client);
+        return;
+    }
+    send_chunked_eof(client);
 }
 
 // Extract the longest complete valid UTF-8 prefix of `buf`, replacing any invalid UTF-8 bytes
@@ -569,7 +627,7 @@ void compute_prefix_hints_from_boundaries(const std::vector<tokenizer::ChatMessa
         ++leading_sys;
     }
 
-    // In Qwen4/Inkling2, turn_boundaries has an optional entry at index 0 for the tools block
+    // In Qwen4, turn_boundaries has an optional entry at index 0 for the tools block
     // followed by one boundary per message in order.
     const size_t tools_offset = tools_enabled ? 1u : 0u;
     if ((leading_sys > 0 || tools_enabled) && leading_sys < msgs.size()) {
@@ -1226,9 +1284,27 @@ void run_generation(socket_t fd,
             res.stop_reason = StopReasonKind::Cancelled;
             std::fprintf(stderr, "[extensa-srv] req=%s prompt=%u/%uc cancelled during prefill (%.2fs)\n",
                          params.req_id.c_str(), res.prompt_tokens, res.cached_tokens, res.prefill_sec);
+        } else if (!params.images.empty() && res.prompt_tokens >= engine.max_ctx()) {
+            // Engine rejected multimodal expansion before mutating KV state; return 400 (or stream error) cleanly.
+            if (res.err.empty()) res.err = "prompt exceeds context length after image expansion";
+            if (cb.on_stream_open) {
+                res.stop_reason = StopReasonKind::Error;
+            } else {
+                res.prompt_invalid = true;
+            }
         } else {
             res.prefill_failed = true;
             res.stop_reason = StopReasonKind::Error;
+        }
+        return;
+    }
+
+    if (res.prompt_tokens >= engine.max_ctx()) {
+        res.err = "prompt exceeds context length after image expansion";
+        if (cb.on_stream_open) {
+            res.stop_reason = StopReasonKind::Error;
+        } else {
+            res.prompt_invalid = true;
         }
         return;
     }
@@ -1250,12 +1326,9 @@ void run_generation(socket_t fd,
 
     const int32_t eos_id = tok.eos_token_id();
     const int32_t eot_id = tok.eot_token_id();
-    const bool is_inkling = (tok.chat_format() == tokenizer::ChatFormat::Inkling2);
-    const int32_t think_start_id = is_inkling ? tok.special_id("<|content_thinking|>") : tok.special_id("<think>");
-    const int32_t think_end_id = is_inkling ? tok.special_id("<|end_message|>") : tok.special_id("</think>");
-    const int32_t ink_msg_model_id = is_inkling ? tok.special_id("<|message_model|>") : -1;
-    const int32_t ink_content_text_id = is_inkling ? tok.special_id("<|content_text|>") : -1;
-    bool in_think = (!is_inkling && params.chat_opts.reasoning_effort != "off" && think_start_id >= 0);
+    const int32_t think_start_id = tok.special_id("<think>");
+    const int32_t think_end_id = tok.special_id("</think>");
+    bool in_think = (params.chat_opts.reasoning_effort != "off" && think_start_id >= 0);
     bool saw_think_end = false;
     uint32_t think_span_tokens = 0;
 
@@ -1268,15 +1341,14 @@ void run_generation(socket_t fd,
     }
 
     const int32_t tool_call_open_id =
-        params.tools_enabled ? (is_inkling ? tok.special_id("<|content_invoke_tool_json|>") : tok.special_id("<tool_call>")) : -1;
+        params.tools_enabled ? tok.special_id("<tool_call>") : -1;
     const int32_t tool_call_close_id =
-        params.tools_enabled ? (is_inkling ? tok.special_id("<|end_message|>") : tok.special_id("</tool_call>")) : -1;
+        params.tools_enabled ? tok.special_id("</tool_call>") : -1;
     StreamingToolCallParser tool_parser(params.tools_enabled ? &params.tool_schemas : nullptr);
     StopSequenceFilter stop_filter(std::move(params.stop_sequences));
     std::vector<ToolStreamEvent> tool_events;
     bool in_tool = false;
     bool saw_any_tool_open = false;
-    bool ink_in_model_header = false;
     bool stopped_by_disable_parallel = false;
     std::string utf8_pending;
     std::vector<int32_t> generated;
@@ -1320,66 +1392,7 @@ void run_generation(socket_t fd,
         if (params.tool_choice_runner) {
             (void) params.tool_choice_runner->accept_token(next_tok);
         }
-        if (is_inkling) {
-            if (next_tok == ink_msg_model_id) {
-                ink_in_model_header = true;
-                return true;
-            }
-            if (next_tok == ink_content_text_id) {
-                ink_in_model_header = false;
-                if (in_think && !utf8_pending.empty()) {
-                    if (!emit_delta_text(/*is_reasoning=*/true, utf8_pending)) return false;
-                    utf8_pending.clear();
-                }
-                in_think = false;
-                return true;
-            }
-            if (think_start_id >= 0 && next_tok == think_start_id) {
-                ink_in_model_header = false;
-                in_think = true;
-                return true;
-            }
-            if (tool_call_open_id >= 0 && next_tok == tool_call_open_id) {
-                ink_in_model_header = false;
-                utf8_pending.clear();  // discard preceding model-header tool name
-                std::string held;
-                stop_filter.flush(held);
-                if (!held.empty() && !emit_delta_text(/*is_reasoning=*/false, held)) return false;
-                in_think = false;
-                in_tool = true;
-                saw_any_tool_open = true;
-                tool_parser.on_tool_open(tool_events, /*json_mode=*/true);
-                return dispatch_tool_events();
-            }
-            if (think_end_id >= 0 && next_tok == think_end_id) {
-                ink_in_model_header = false;
-                if (in_tool) {
-                    if (!utf8_pending.empty()) {
-                        tool_parser.on_text(utf8_pending, tool_events);
-                        utf8_pending.clear();
-                    }
-                    tool_parser.on_tool_close(tool_events);
-                    in_tool = false;
-                    if (!dispatch_tool_events()) return false;
-                    if (params.tool_choice_runner && params.tool_choice_runner->should_stop_after_tool()) {
-                        stopped_by_disable_parallel = true;
-                        res.stop_reason = StopReasonKind::ToolCalls;
-                        return false;
-                    }
-                    return true;
-                }
-                if (!utf8_pending.empty()) {
-                    if (!emit_delta_text(in_think, utf8_pending)) return false;
-                    utf8_pending.clear();
-                }
-                in_think = false;
-                return true;
-            }
-            if (ink_in_model_header) {
-                return true;  // swallow tool-name header between <|message_model|> and <|content_invoke_tool_json|>
-            }
-        }
-        if (!in_tool && !is_inkling && think_end_id >= 0 && next_tok == think_end_id) {
+        if (!in_tool && think_end_id >= 0 && next_tok == think_end_id) {
             if (in_think && !saw_think_end) {
                 saw_think_end = true;
                 think_span_tokens = static_cast<uint32_t>(generated.size() - 1u);
@@ -1391,11 +1404,11 @@ void run_generation(socket_t fd,
             in_think = false;
             return true;
         }
-        if (!in_tool && !is_inkling && think_start_id >= 0 && next_tok == think_start_id) {
+        if (!in_tool && think_start_id >= 0 && next_tok == think_start_id) {
             in_think = true;
             return true;
         }
-        if (!is_inkling && !in_think && tool_call_open_id >= 0 && next_tok == tool_call_open_id) {
+        if (!in_think && tool_call_open_id >= 0 && next_tok == tool_call_open_id) {
             if (!in_tool) {
                 if (!utf8_pending.empty()) {
                     std::string safe_out;
@@ -1415,10 +1428,10 @@ void run_generation(socket_t fd,
                 in_tool = true;
                 saw_any_tool_open = true;
             }
-            tool_parser.on_tool_open(tool_events, /*json_mode=*/false);
+            tool_parser.on_tool_open(tool_events);
             return dispatch_tool_events();
         }
-        if (!is_inkling && in_tool && tool_call_close_id >= 0 && next_tok == tool_call_close_id) {
+        if (in_tool && tool_call_close_id >= 0 && next_tok == tool_call_close_id) {
             if (!utf8_pending.empty()) {
                 tool_parser.on_text(utf8_pending, tool_events);
                 utf8_pending.clear();
@@ -1470,6 +1483,7 @@ void run_generation(socket_t fd,
             res.stop_reason = StopReasonKind::Eos;
         } else if (emit_generated_tok(cur_tok)) {
             std::vector<int32_t> step_toks;
+            const DecodeStepFn decode_step = decode_step_hook_for(engine.ctx);
             while (generated.size() < max_tokens && res.client_alive) {
                 if (std::chrono::steady_clock::now() >= metrics.next_update) metrics.publish();
                 if (cancel_check.is_cancelled()) {
@@ -1501,6 +1515,17 @@ void run_generation(socket_t fd,
                         if (generated.size() >= max_tokens) break;
                     }
                     if (stop_now) break;
+                } else if (decode_step != nullptr) {
+                    if (!decode_step(engine.ctx, cur_tok, params.sampling, generated, cur_tok, res.err,
+                                     params.grammar_runner.get(), params.tool_choice_runner.get())) {
+                        res.stop_reason = StopReasonKind::Error;
+                        break;
+                    }
+                    if (cur_tok == eos_id || cur_tok == eot_id) {
+                        res.stop_reason = StopReasonKind::Eos;
+                        break;
+                    }
+                    if (!emit_generated_tok(cur_tok)) break;
                 } else {
                     if (!engine.forward_token(cur_tok, /*compute_logits=*/true, res.err)) {
                         res.stop_reason = StopReasonKind::Error;
@@ -1588,7 +1613,7 @@ void run_generation(socket_t fd,
          res.stop_reason == StopReasonKind::MaxTokens || res.stop_reason == StopReasonKind::StopSequence);
     const bool anthropic_tool_loop = params.is_anthropic_messages && !res.tool_calls.empty();
     if (idle_think_compact_enabled() && engine.supports_idle_compact() &&
-        !is_inkling && params.images.empty() && params.chat_opts.add_generation_prompt &&
+        params.images.empty() && params.chat_opts.add_generation_prompt &&
         tokenizer::qwen4_template_effort(params.chat_opts.reasoning_effort) != "off" &&
         clean_finish && saw_think_end && !in_think && think_span_tokens > 0u &&
         !anthropic_tool_loop &&
@@ -1614,7 +1639,8 @@ void run_generation(socket_t fd,
         }
     }
 
-    const uint32_t new_pf_tokens = res.prompt_tokens - res.cached_tokens;
+    const uint32_t new_pf_tokens =
+        (res.prompt_tokens >= res.cached_tokens) ? (res.prompt_tokens - res.cached_tokens) : 0u;
     std::fprintf(stderr,
                  "[extensa-srv] req=%s prompt=%u/%uc (%.1f tok/s) gen=%u (%.2f tok/s%s) finish=%s\n",
                  params.req_id.c_str(), res.prompt_tokens, res.cached_tokens,
@@ -1743,7 +1769,7 @@ bool parse_and_validate_openai_sampling(const json::Value& root,
     return true;
 }
 
-void handle_chat_completions(socket_t fd,
+void handle_chat_completions(InferenceSocket fd,
                              const std::string& body,
                              ServeEngine& engine,
                              const tokenizer::TiktokenTokenizer& tok,
@@ -1795,7 +1821,7 @@ void handle_chat_completions(socket_t fd,
                 std::string img_err;
                 if (!parse_openai_content_array_raw(*c, cm, gen.images, img_err)) {
                     send_error_response(fd, /*anthropic_format=*/false, 400, "Bad Request",
-                                        "invalid_request_error", img_err);
+                                        "invalid_request_error", img_err, cfg.cors_origin);
                     return;
                 }
             }
@@ -1816,7 +1842,8 @@ void handle_chat_completions(socket_t fd,
                     !tool_call_prompt_args(args_present ? args->as_string() : std::string_view{}, call.args)) {
                     send_error_response(
                         fd, /*anthropic_format=*/false, 400, "Bad Request", "invalid_request_error",
-                        "invalid tool_calls entry: function.name and a JSON-object string function.arguments are required");
+                        "invalid tool_calls entry: function.name and a JSON-object string function.arguments are required",
+                        cfg.cors_origin);
                     return;
                 }
                 call.name = name->as_string();
@@ -1894,7 +1921,7 @@ void handle_chat_completions(socket_t fd,
     if (const auto* tl = root.get("tools"); tl && !tl->is_null()) {
         if (!tl->is_array()) {
             send_error_response(fd, /*anthropic_format=*/false, 400, "Bad Request",
-                                "invalid_request_error", "tools must be an array");
+                                "invalid_request_error", "tools must be an array", cfg.cors_origin);
             return;
         }
         if (!tl->as_array().empty()) {
@@ -1917,7 +1944,8 @@ void handle_chat_completions(socket_t fd,
             if (!ok) {
                 send_error_response(fd, /*anthropic_format=*/false, 400, "Bad Request",
                                     "invalid_request_error",
-                                    "each tools entry must be {\"type\":\"function\",\"function\":{\"name\":...}}");
+                                    "each tools entry must be {\"type\":\"function\",\"function\":{\"name\":...}}",
+                                    cfg.cors_origin);
                 return;
             }
             parsed_tool_schemas = extract_tool_param_schemas(*tl);
@@ -1935,7 +1963,8 @@ void handle_chat_completions(socket_t fd,
             } else if (cs == "required") {
                 if (declared_tool_names.empty()) {
                     send_error_response(fd, /*anthropic_format=*/false, 400, "Bad Request",
-                                        "invalid_request_error", "tool_choice \"required\" requires non-empty tools");
+                                        "invalid_request_error", "tool_choice \"required\" requires non-empty tools",
+                                        cfg.cors_origin);
                     return;
                 }
                 tc_spec.mode = ToolChoiceMode::Required;
@@ -1943,7 +1972,8 @@ void handle_chat_completions(socket_t fd,
             } else {
                 send_error_response(fd, /*anthropic_format=*/false, 400, "Bad Request",
                                     "invalid_request_error",
-                                    "invalid tool_choice (expected \"none\", \"auto\", \"required\", or function object)");
+                                    "invalid tool_choice (expected \"none\", \"auto\", \"required\", or function object)",
+                                    cfg.cors_origin);
                 return;
             }
         } else if (choice->is_object()) {
@@ -1954,13 +1984,15 @@ void handle_chat_completions(socket_t fd,
                 !fn_name || !fn_name->is_string() || fn_name->as_string().empty()) {
                 send_error_response(
                     fd, /*anthropic_format=*/false, 400, "Bad Request", "invalid_request_error",
-                    "tool_choice object must be {\"type\":\"function\",\"function\":{\"name\":\"...\"}}");
+                    "tool_choice object must be {\"type\":\"function\",\"function\":{\"name\":\"...\"}}",
+                    cfg.cors_origin);
                 return;
             }
             if (declared_tool_names.empty() || declared_tool_set.find(fn_name->as_string()) == declared_tool_set.end()) {
                 send_error_response(
                     fd, /*anthropic_format=*/false, 400, "Bad Request", "invalid_request_error",
-                    "tool_choice function \"" + fn_name->as_string() + "\" is not present in tools");
+                    "tool_choice function \"" + fn_name->as_string() + "\" is not present in tools",
+                    cfg.cors_origin);
                 return;
             }
             tc_spec.mode = ToolChoiceMode::Named;
@@ -1968,7 +2000,8 @@ void handle_chat_completions(socket_t fd,
             tc_spec.allowed_names = {tc_spec.forced_name};
         } else {
             send_error_response(fd, /*anthropic_format=*/false, 400, "Bad Request",
-                                "invalid_request_error", "tool_choice must be a string or object");
+                                "invalid_request_error", "tool_choice must be a string or object",
+                                cfg.cors_origin);
             return;
         }
     }
@@ -1976,7 +2009,8 @@ void handle_chat_completions(socket_t fd,
     if (const auto* ptc = root.get("parallel_tool_calls"); ptc && !ptc->is_null()) {
         if (!ptc->is_bool()) {
             send_error_response(fd, /*anthropic_format=*/false, 400, "Bad Request",
-                                "invalid_request_error", "parallel_tool_calls must be a boolean");
+                                "invalid_request_error", "parallel_tool_calls must be a boolean",
+                                cfg.cors_origin);
             return;
         }
         tc_spec.disable_parallel = !ptc->as_bool();
@@ -2015,14 +2049,15 @@ void handle_chat_completions(socket_t fd,
             }
             if (!schema_val || !schema_val->is_object()) {
                 send_error_response(fd, /*anthropic_format=*/false, 400, "Bad Request",
-                                    "invalid_request_error", "response_format.json_schema.schema object is required");
+                                    "invalid_request_error", "response_format.json_schema.schema object is required",
+                                    cfg.cors_origin);
                 return;
             }
             JsonSchemaGrammar gram;
             std::string gerr;
             if (!JsonSchemaGrammar::from_json_schema(*schema_val, gram, gerr)) {
                 send_error_response(fd, /*anthropic_format=*/false, 400, "Bad Request",
-                                    "invalid_request_error", "invalid json_schema: " + gerr);
+                                    "invalid_request_error", "invalid json_schema: " + gerr, cfg.cors_origin);
                 return;
             }
             if (!forcing_tool) {
@@ -2033,7 +2068,8 @@ void handle_chat_completions(socket_t fd,
         } else if (rf_type != "text") {
             send_error_response(
                 fd, /*anthropic_format=*/false, 400, "Bad Request", "invalid_request_error",
-                "unsupported response_format.type (expected text, json_object, or json_schema)");
+                "unsupported response_format.type (expected text, json_object, or json_schema)",
+                cfg.cors_origin);
             return;
         }
     }
@@ -2053,7 +2089,7 @@ void handle_chat_completions(socket_t fd,
     if (stream) {
         cb.on_stream_open = [&]() -> bool {
             stream_committed = true;
-            return send_str(fd, sse_response_headers(cfg.cors_origin));
+            return fd.sse_open || send_str(fd, sse_response_headers(cfg.cors_origin));
         };
         cb.keepalive_ms = cfg.sse_keepalive_ms;
         cb.on_prefill_done = [&](uint32_t, uint32_t) -> bool {
@@ -2213,7 +2249,7 @@ void handle_anthropic_count_tokens(socket_t fd,
                        cfg.cors_origin);
 }
 
-void handle_anthropic_messages(socket_t fd,
+void handle_anthropic_messages(InferenceSocket fd,
                                const std::string& body,
                                ServeEngine& engine,
                                const tokenizer::TiktokenTokenizer& tok,
@@ -2307,7 +2343,7 @@ void handle_anthropic_messages(socket_t fd,
     if (areq.stream) {
         cb.on_stream_open = [&]() -> bool {
             stream_committed = true;
-            return send_str(fd, sse_response_headers(cfg.cors_origin));
+            return fd.sse_open || send_str(fd, sse_response_headers(cfg.cors_origin));
         };
         cb.keepalive_ms = cfg.sse_keepalive_ms;
         cb.on_prefill_done = [&](uint32_t prompt_tokens, uint32_t cached_tokens) -> bool {
@@ -2416,7 +2452,7 @@ void handle_anthropic_messages(socket_t fd,
     }
 }
 
-void handle_openai_responses(socket_t fd,
+void handle_openai_responses(InferenceSocket fd,
                              const std::string& body,
                              ServeEngine& engine,
                              const tokenizer::TiktokenTokenizer& tok,
@@ -2803,7 +2839,7 @@ void handle_openai_responses(socket_t fd,
     if (stream) {
         cb.on_stream_open = [&]() -> bool {
             stream_committed = true;
-            return send_str(fd, sse_response_headers(cfg.cors_origin));
+            return fd.sse_open || send_str(fd, sse_response_headers(cfg.cors_origin));
         };
         cb.keepalive_ms = cfg.sse_keepalive_ms;
         cb.on_prefill_done = [&](uint32_t, uint32_t) -> bool {
@@ -3669,16 +3705,22 @@ int run_openai_server(const ServerHooks& hooks,
             if (hooks.idle_maintenance) hooks.idle_maintenance();
             idle_work = hooks.idle_step && hooks.idle_step();
             const bool retry_failed = sleep_failed_flag.load(std::memory_order_acquire);
-            if (cfg.idle_sleep_sec > 0 && hooks.is_awake && hooks.sleep_now &&
-                (hooks.is_awake() || retry_failed)) {
+            // Without idle sleep (e.g. --lazy-start alone) a failed wake's unconfirmed teardown is
+            // still retried, every kTeardownRetrySec, so partial GPU state is not held indefinitely.
+            constexpr uint32_t kTeardownRetrySec = 30;
+            const bool awake_now = hooks.is_awake && hooks.is_awake();
+            const bool idle_sleep_on = cfg.idle_sleep_sec > 0;
+            const uint32_t retry_sec = idle_sleep_on ? cfg.idle_sleep_sec : kTeardownRetrySec;
+            if (hooks.is_awake && hooks.sleep_now &&
+                (idle_sleep_on ? (awake_now || retry_failed) : (retry_failed && !awake_now))) {
                 const auto now = Clock::now();
                 const auto idle_s = std::chrono::duration_cast<std::chrono::seconds>(now - last_activity).count();
                 const bool retry_due =
                     !retry_failed ||
                     last_sleep_attempt == Clock::time_point::min() ||
                     std::chrono::duration_cast<std::chrono::seconds>(now - last_sleep_attempt).count() >=
-                        static_cast<int64_t>(cfg.idle_sleep_sec);
-                if (idle_s >= static_cast<int64_t>(cfg.idle_sleep_sec) && retry_due) {
+                        static_cast<int64_t>(retry_sec);
+                if ((!idle_sleep_on || idle_s >= static_cast<int64_t>(cfg.idle_sleep_sec)) && retry_due) {
                     if (prepare_teardown() && hooks.sleep_now()) {
                         metrics.hit_ratio = -1;
                         metrics.stats = {};
@@ -3706,8 +3748,8 @@ int run_openai_server(const ServerHooks& hooks,
         }
         if (pop_st == BoundedQueue<ParsedWorkItem>::PopStatus::Closed) break;
 
-        socket_t cfd = item.fd;
         const HttpRequest& req = item.req;
+        InferenceSocket cfd{item.fd, false, req.path == "/v1/responses"};
         const bool is_anthropic_path = (req.path == "/v1/messages");
 
         if (is_client_disconnected(cfd)) {
@@ -3720,8 +3762,23 @@ int run_openai_server(const ServerHooks& hooks,
         if (req.method == "POST" &&
             (req.path == "/v1/chat/completions" || req.path == "/v1/messages" || req.path == "/v1/responses")) {
             last_activity = Clock::now();
+            // Authentication and routing have completed on the parser thread.
+            std::optional<SseKeepalive> wake_keepalive;
+            if (hooks.is_awake && !hooks.is_awake()) {
+                const auto parsed = json::parse(req.body);
+                const auto* stream = parsed.ok && parsed.value.is_object() ? parsed.value.get("stream") : nullptr;
+                if (stream && stream->as_bool(false)) {
+                    if (!send_str(cfd, sse_response_headers(cfg.cors_origin))) {
+                        compat::close_socket(cfd);
+                        continue;
+                    }
+                    cfd.sse_open = true;
+                    if (cfg.sse_keepalive_ms) wake_keepalive.emplace(cfd.fd, cfg.sse_keepalive_ms);
+                }
+            }
             std::string wake_err;
             ServeEngine* eng = hooks.ensure_awake ? hooks.ensure_awake(wake_err) : nullptr;
+            const bool connected = !wake_keepalive || wake_keepalive->finish();
             const bool awake = hooks.is_awake ? hooks.is_awake() : (eng != nullptr);
             bool teardown_failed = sleep_failed_flag.load(std::memory_order_acquire);
             if (!eng) {
@@ -3734,9 +3791,15 @@ int run_openai_server(const ServerHooks& hooks,
                 teardown_failed = false;
                 last_sleep_attempt = Clock::time_point::min();
             }
+            // A cold load can take longer than --idle-sleep; restart the idle interval once awake.
+            if (eng) last_activity = Clock::now();
             metrics.publish(teardown_failed);
             sleep_failed_flag.store(teardown_failed, std::memory_order_release);
             sleeping_flag.store(!awake && !teardown_failed, std::memory_order_release);
+            if (!connected) {
+                compat::close_socket(cfd);
+                continue;
+            }
             if (!eng) {
                 send_error_response(cfd, is_anthropic_path, 503, "Service Unavailable",
                                     is_anthropic_path ? "overloaded_error" : "server_error",

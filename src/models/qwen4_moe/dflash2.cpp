@@ -4,6 +4,7 @@
 #include "extensa/core/safetensors.hpp"
 #include "extensa/models/qwen4_moe/config.hpp"
 #include "extensa/models/qwen4_moe/ops.hpp"
+#include "extensa/models/qwen4_moe/ops_spec_fold.hpp"
 #include "extensa/ops/gemv.hpp"
 #include "extensa/ops/philox.hpp"
 #include "extensa/tokenizer/tiktoken_bpe.hpp"
@@ -14,9 +15,15 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <cstdint>
+#include <cstdio>
 #include <vector>
 
 namespace extensa::models::qwen4_moe {
+namespace dflash2_kernels {
+// Defined in dflash2_ops.cu: discards the last (non-sticky) CUDA error after a soft-fallback failure.
+void df2_clear_last_error();
+}  // namespace dflash2_kernels
 namespace {
 
 inline float bf16_to_f32_host(uint16_t b) {
@@ -331,6 +338,12 @@ void SpecCostModel::reset_all() {
     draft_overhead_ms = 1.2f;
     verify_fixed_ms = 11.5f;
     verify_var_unit_ms = 0.85f;
+    // Project the cold 0.42 ms/token prior into the exact 10-85% slope band so it always
+    // activates in-band (hybrid keeps 0.0f so the legacy CPU miss slope carries the cost).
+    gpu_var_unit_ms = all_vram_
+        ? std::clamp(kGpuSlopePriorMs, 0.10f * verify_fixed_ms, 0.85f * verify_fixed_ms)
+        : 0.0f;
+    gpu_slope_obs = 0u;
     cost_obs = 0u;
 }
 
@@ -338,11 +351,40 @@ bool SpecCostModel::enabled() {
     return true;
 }
 
+int SpecCostModel::adaptive_v_mode() {
+    const char* env = std::getenv("EXTENSA_ALL_VRAM_ADAPTIVE_V");
+    if (env != nullptr) {
+        // Exact string match only: atoi would silently coerce malformed ("2x", " 1") or
+        // overflowing values into a valid mode, so every other value falls back to legacy 0.
+        if (std::strcmp(env, "1") == 0) return 1;
+        if (std::strcmp(env, "2") == 0) return 2;
+    }
+    return 0;
+}
+
+void SpecCostModel::set_all_vram(bool resident, int mode) {
+    adaptive_mode_ = mode;
+    if (resident == all_vram_) return;
+    all_vram_ = resident;
+    gpu_slope_obs = 0u;
+    // Project the cold 0.42 ms/token prior into the exact 10-85% slope band on the false->true
+    // transition so the first observation can never override it from outside the band.
+    gpu_var_unit_ms = resident
+        ? std::clamp(kGpuSlopePriorMs, 0.10f * verify_fixed_ms, 0.85f * verify_fixed_ms)
+        : 0.0f;
+}
+
 float SpecCostModel::predict_step_ms(uint32_t W) const {
     if (W <= 1u) return std::max(0.1f, verify_fixed_ms);
     const float w_f = static_cast<float>(W);
     const float n_tiles = static_cast<float>((W + kTcTileN - 1u) / kTcTileN);
     const float gpu_fixed = verify_fixed_ms * (1.0f + 0.65f * (n_tiles - 1.0f));
+    if (all_vram_ && adaptive_mode_ == 1) {
+        // Wave 5A mode 1: the online GPU-MoE unique-expert slope replaces the collapsed 0.015 ms/tok
+        // linear term; all_vram rounds have cpu_miss_ms == 0 so the CPU slope carries nothing.
+        const float phi = (std::pow(w_f, 0.72f) - 1.0f) / (std::pow(8.0f, 0.72f) - 1.0f);
+        return std::max(0.1f, draft_overhead_ms + gpu_fixed + gpu_var_unit_ms * phi);
+    }
     const float gpu_linear = 0.015f * verify_fixed_ms * static_cast<float>(W - 2u);
     const float cpu_var = verify_var_unit_ms * std::pow(w_f, 0.75f);
     return std::max(0.1f, draft_overhead_ms + gpu_fixed + gpu_linear + cpu_var);
@@ -378,7 +420,16 @@ uint32_t SpecCostModel::choose_verify_window(const float* draft_probs,
                                              uint32_t min_V,
                                              bool stochastic) const {
     if (max_V <= 1u) return max_V;
-    const uint32_t eff_min = std::min<uint32_t>(std::max<uint32_t>(min_V, 2u), max_V);
+
+    // Wave 5A mode 1 (EXTENSA_ALL_VRAM_ADAPTIVE_V=1, all_vram): bucketed {3, 5, 8} ladder instead of
+    // the full 2..max_V sweep, so high-entropy prose never pins V=8 on the collapsed cost model.
+    const bool ladder = (all_vram_ && adaptive_mode_ == 1);
+    static constexpr uint32_t kLadder[3] = {3u, 5u, 8u};
+
+    uint32_t eff_min = std::min<uint32_t>(std::max<uint32_t>(min_V, 2u), max_V);
+    // The ladder's own floor is rung 3: a sampled min_V of 4 must never skip rung 3 nor return an
+    // off-ladder 4, so clamp the effective floor to the ladder minimum before the early return.
+    if (ladder) eff_min = std::min<uint32_t>(eff_min, kLadder[0]);
     if (max_V <= eff_min) return max_V;
 
     // Expected emitted tokens E[a(v) + 1] = 1 + sum_{j=0}^{v-1} prod_{i=0}^{j} q_i.
@@ -399,14 +450,24 @@ uint32_t SpecCostModel::choose_verify_window(const float* draft_probs,
         }
         cum_p *= q_j;
         exp_tok += cum_p;
-        if (W >= eff_min) {
-            const float step_ms = predict_step_ms(W);
-            const float rate = exp_tok / step_ms;
-            if (rate > best_rate) {
-                best_rate = rate;
-                best_W = W;
+        if (W < eff_min) continue;
+        if (ladder) {
+            bool on_ladder = false;
+            for (uint32_t i = 0; i < 3u; ++i) {
+                if (W == kLadder[i]) { on_ladder = true; break; }
             }
+            if (!on_ladder) continue;
         }
+        const float step_ms = predict_step_ms(W);
+        const float rate = exp_tok / step_ms;
+        if (rate > best_rate) {
+            best_rate = rate;
+            best_W = W;
+        }
+    }
+    if (ladder && best_rate < 0.0f) {
+        // Ladder empty (max_V < 3): fall back to the widest allowed window.
+        return max_V;
     }
     return best_W;
 }
@@ -426,17 +487,43 @@ void SpecCostModel::observe_round(uint32_t W_verified,
                 ? draft_plus_commit_ms
                 : ((1.0f - alpha_c) * draft_overhead_ms + alpha_c * draft_plus_commit_ms);
         }
-        const float cpu_clamped = std::clamp(cpu_miss_ms, 0.0f, verify_ms * 0.85f);
-        const float n_tiles = static_cast<float>((W_verified + kTcTileN - 1u) / kTcTileN);
-        const float tile_mult = 1.0f + 0.65f * (n_tiles - 1.0f) + 0.015f * static_cast<float>(W_verified - 2u);
-        const float obs_fixed = std::max(verify_ms - cpu_clamped, 0.25f * verify_ms) / tile_mult;
-        const float obs_var = cpu_clamped / std::pow(static_cast<float>(W_verified), 0.75f);
-        verify_fixed_ms = (cost_obs == 0u)
-            ? obs_fixed
-            : ((1.0f - alpha_c) * verify_fixed_ms + alpha_c * obs_fixed);
-        verify_var_unit_ms = (cost_obs == 0u)
-            ? obs_var
-            : ((1.0f - alpha_c) * verify_var_unit_ms + alpha_c * obs_var);
+        if (all_vram_ && adaptive_mode_ == 1 && cpu_miss_ms == 0.0f) {
+            // Wave 5A mode 1: stable 2-parameter online update of (verify_fixed_ms, gpu_var_unit_ms)
+            // against the same basis predict_step_ms() uses: verify_fixed_ms * tile_mult(W) +
+            // gpu_var_unit_ms * phi(W), with phi(W) = (W^0.72 - 1) / (8^0.72 - 1) and the N=8 tile
+            // multiplier tile_mult(W) = 1 + 0.65 * (ceil(W/8) - 1) so W > 8 alt-branch rounds are
+            // fit with their tile term. The joint gradient step is LMS-normalized by the squared
+            // basis norm (tile_mult^2 + phi^2; reduces to 1 + phi^2 on the {3,5,8} ladder), and the
+            // fixed cost is floored BEFORE the slope clamp so std::clamp() never sees lo > hi (UB)
+            // even after a single fast cold round. The slope is held to the exact 10-85% band; the
+            // cold prior is projected into that band on activation/reset (see set_all_vram), so the
+            // first observation can never override it from outside the band.
+            const float w_f = static_cast<float>(W_verified);
+            const float n_tiles = static_cast<float>((W_verified + kTcTileN - 1u) / kTcTileN);
+            const float tile_mult = 1.0f + 0.65f * (n_tiles - 1.0f);
+            const float phi = (std::pow(w_f, 0.72f) - 1.0f) / (std::pow(8.0f, 0.72f) - 1.0f);
+            const float err = verify_ms - (verify_fixed_ms * tile_mult + gpu_var_unit_ms * phi);
+            const float basis_norm = tile_mult * tile_mult + phi * phi;
+            verify_fixed_ms += alpha_c * err * tile_mult / basis_norm;
+            gpu_var_unit_ms += alpha_c * err * phi / basis_norm;
+            verify_fixed_ms = std::max(verify_fixed_ms, kVerifyFixedFloorMs);
+            gpu_var_unit_ms = std::clamp(gpu_var_unit_ms,
+                                         0.10f * verify_fixed_ms,
+                                         0.85f * verify_fixed_ms);
+            ++gpu_slope_obs;
+        } else {
+            const float cpu_clamped = std::clamp(cpu_miss_ms, 0.0f, verify_ms * 0.85f);
+            const float n_tiles = static_cast<float>((W_verified + kTcTileN - 1u) / kTcTileN);
+            const float tile_mult = 1.0f + 0.65f * (n_tiles - 1.0f) + 0.015f * static_cast<float>(W_verified - 2u);
+            const float obs_fixed = std::max(verify_ms - cpu_clamped, 0.25f * verify_ms) / tile_mult;
+            const float obs_var = cpu_clamped / std::pow(static_cast<float>(W_verified), 0.75f);
+            verify_fixed_ms = (cost_obs == 0u)
+                ? obs_fixed
+                : ((1.0f - alpha_c) * verify_fixed_ms + alpha_c * obs_fixed);
+            verify_var_unit_ms = (cost_obs == 0u)
+                ? obs_var
+                : ((1.0f - alpha_c) * verify_var_unit_ms + alpha_c * obs_var);
+        }
         ++cost_obs;
     }
 
@@ -462,11 +549,14 @@ void SpecCostModel::observe_round(uint32_t W_verified,
 }
 
 bool ReAnchorState::enabled() {
-    const char* env = std::getenv("EXTENSA_DFLASH_REANCHOR");
-    if (env != nullptr && env[0] != '\0') {
-        return std::atoi(env) != 0;
-    }
-    return false;
+    static const bool value = [] {
+        const char* env = std::getenv("EXTENSA_DFLASH_REANCHOR");
+        if (env != nullptr && env[0] != '\0') {
+            return std::atoi(env) != 0;
+        }
+        return false;
+    }();
+    return value;
 }
 
 bool SamSkipController::env_enabled() {
@@ -607,14 +697,6 @@ void SamSkipController::tick_dflash_round() {
     }
 }
 
-// Retired runtime toggles hardcoded to their exact unset defaults (kept as temporary wrappers for engine callers).
-bool decode_fuse_v2_enabled() { return true; }
-bool causal_alpha_fix_enabled() { return false; }
-bool no_det_branch_b_stoch_enabled() { return true; }
-bool dual_shaping_ema_enabled() { return false; }
-bool suffix_stoch_guard_enabled() { return true; }
-bool ple_early_submit_enabled() { return false; }
-
 DFlash2Drafter::~DFlash2Drafter() { release(); }
 
 void DFlash2Drafter::release() {
@@ -638,6 +720,7 @@ void DFlash2Drafter::release() {
         h_succ_cb_mapped_ = nullptr;
         d_succ_cb_mapped_ = nullptr;
     }
+    free_selector_codebook_vram();
     use_gpu_selector_ = false;
     h_emb_ = nullptr;
     h_cand_ids_ = nullptr;
@@ -649,6 +732,8 @@ void DFlash2Drafter::release() {
     h_out_tree_ = nullptr;
     h_commit_meta_ = nullptr;
     pending_commit_ = {};
+    unified_reseed_armed_ = false;
+    unified_embed_mapped_dev_ = nullptr;
     d_cand_lse_ = nullptr;
     d_stoch_params_ = nullptr;
     d_draft_dists_ = nullptr;
@@ -690,6 +775,61 @@ void DFlash2Drafter::release() {
     kv_ring_int8_ = false;
     nvfp4_all_active_ = false;
     loaded_ = false;
+}
+
+void DFlash2Drafter::free_selector_codebook_vram() {
+    dflash2_kernels::df2_free_device(d_pred_cb_vram_);
+    dflash2_kernels::df2_free_device(d_succ_cb_vram_);
+    d_pred_cb_vram_ = nullptr;
+    d_succ_cb_vram_ = nullptr;
+    cb_vram_bytes_ = 0u;
+}
+
+// Move the mapped-host selector codebooks into owned VRAM on large, roomy GPUs only. Runs after every other
+// drafter allocation so the headroom check sees the drafter's full footprint. DFlash2 loads before the Qwen4
+// engine's init(), so promoting only on >= 24 GiB GPUs with >= 4 GiB free leaves the engine's
+// compute_memory_plan() to see the exact post-DFlash2 free VRAM and budget KV pages / experts around it.
+// Any failure keeps the mapped path (the pinned copies are released only after a successful H2D copy) and
+// clears the CUDA error state so a failed opportunistic promotion never poisons later launches.
+void DFlash2Drafter::promote_selector_codebooks_to_vram(uint64_t cb_bytes) {
+    if (!use_gpu_selector_ || !h_pred_cb_mapped_ || !h_succ_cb_mapped_ || cb_bytes == 0u) return;
+    // Fresh mapped codebooks are present, so any VRAM copy left over from an earlier load() is stale.
+    free_selector_codebook_vram();
+    if (!ops::large_blackwell_decode()) return;
+    constexpr uint64_t kMinTotalVram = 24ull << 30;
+    constexpr uint64_t kMinHeadroom = 4ull << 30;
+    if (cb_bytes > (UINT64_MAX - kMinHeadroom) / 2ull) return;
+    std::string qerr;
+    uint64_t free_b = 0, total_b = 0;
+    if (!query_vram_usage(free_b, total_b, qerr)) {
+        dflash2_kernels::df2_clear_last_error();
+        return;
+    }
+    const uint64_t need = 2ull * cb_bytes;
+    if (total_b < kMinTotalVram || free_b < need + kMinHeadroom) return;
+
+    if (!dflash2_kernels::df2_try_alloc_device(d_pred_cb_vram_, cb_bytes) ||
+        !dflash2_kernels::df2_try_alloc_device(d_succ_cb_vram_, cb_bytes)) {
+        free_selector_codebook_vram();
+        return;
+    }
+    std::string cerr;
+    if (!cuda_copy_h2d(d_pred_cb_vram_, h_pred_cb_mapped_, cb_bytes, cerr) ||
+        !cuda_copy_h2d(d_succ_cb_vram_, h_succ_cb_mapped_, cb_bytes, cerr) || !cuda_sync(cerr)) {
+        free_selector_codebook_vram();
+        dflash2_kernels::df2_clear_last_error();
+        return;
+    }
+    cb_vram_bytes_ = need;
+    std::fprintf(stderr, "[extensa] dflash2: selector codebooks promoted to VRAM (%.1f MiB)\n",
+                 static_cast<double>(need) / (1024.0 * 1024.0));
+    // The GPU selector now reads VRAM only; the pinned host copies are no longer referenced.
+    cuda_free_pinned_small(h_pred_cb_mapped_);
+    cuda_free_pinned_small(h_succ_cb_mapped_);
+    h_pred_cb_mapped_ = nullptr;
+    d_pred_cb_mapped_ = nullptr;
+    h_succ_cb_mapped_ = nullptr;
+    d_succ_cb_mapped_ = nullptr;
 }
 
 void DFlash2Drafter::reset_supplement() {
@@ -776,6 +916,7 @@ bool DFlash2Drafter::load(const std::string& dflash_dir, std::string& err) {
     const auto t0 = Clock::now();
 
     if (!load_dflash2_config(dflash_dir, cfg_, err)) return false;
+    ops::cache_decode_grid_hint();
 
     SafeTensorsArchive ar;
     if (!ar.open(dflash_dir, err)) return false;
@@ -1135,6 +1276,7 @@ bool DFlash2Drafter::load(const std::string& dflash_dir, std::string& err) {
 
     if (!cuda_memset_zero(d_ring_base_, ring_total_bytes_, err)) return false;
     if (!cuda_sync(err)) return false;
+    promote_selector_codebooks_to_vram(cb_bytes);
     shadow_sam_.reset();
 
     supp_bitset_.assign((cfg_.vocab_size + 7u) / 8u, static_cast<uint8_t>(0));
@@ -1174,6 +1316,7 @@ bool DFlash2Drafter::reset(void* stream, std::string& err) {
     sam_skip_stoch_.reset();
     last_alt_cont_len_ = 0u;
     pending_commit_ = {};
+    disarm_unified_reseed();
     shadow_sam_.reset();
     return cuda_memset_zero_async(d_ring_base_, ring_total_bytes_, stream, err);
 }
@@ -1294,10 +1437,15 @@ bool DFlash2Drafter::defer_commit(uint32_t count,
 bool DFlash2Drafter::flush_pending_commit(void* stream, std::string& err) {
     if (!loaded_ || pending_commit_.count == 0u) {
         pending_commit_.count = 0u;
+        // Wave 5C: an armed device meta is redundant once its mirror is flushed/cleared.
+        unified_reseed_armed_ = false;
         return true;
     }
     const DFlashCommitMeta m = pending_commit_;
     pending_commit_ = {};
+    // Wave 5C: taps committed eagerly from the host mirror; the device meta (if any) is no
+    // longer needed, so the next draft() must not fuse it a second time.
+    unified_reseed_armed_ = false;
     return commit(m.count, m.pos0, stream, err, m.branch_b_start, m.path_packed);
 }
 
@@ -1347,7 +1495,21 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
 
     // 1. Initialize persistent MASK rows 1..B-1 ONCE per model load, then upload ONLY anchor_tok (4 KB) + pos (4 B)!
     const uint16_t* emb_table = target_w.host_embed_tokens.data();
-    std::memcpy(h_emb_, emb_table + static_cast<size_t>(anchor_tok) * H, H * sizeof(uint16_t));
+    // A caller can replace the bonus token between rounds. Keep the pending
+    // taps, but upload the actual anchor and the host commit meta in that case.
+    if (unified_reseed_armed_ &&
+        (anchor_tok != unified_anchor_ || !has_pending_commit() || !ring_matches_position(pos))) {
+        disarm_unified_reseed();
+    }
+    // Wave 5C unified spec graph: when armed, the previous round's spec-fold accept kernel wrote
+    // the next anchor token into d_anchor_pos_[1]; the anchor embedding row is re-seeded on-device
+    // by spec_fold_df2_load_anchor_embed_dev (no host memcpy + H2D for the anchor row).
+    const bool unified_embed_ok =
+        (unified_reseed_armed_ && unified_embed_mapped_dev_ != nullptr &&
+         mask_init_emb_key_ == static_cast<const void*>(emb_table));
+    if (!unified_embed_ok) {
+        std::memcpy(h_emb_, emb_table + static_cast<size_t>(anchor_tok) * H, H * sizeof(uint16_t));
+    }
     if (mask_init_emb_key_ != static_cast<const void*>(emb_table)) {
         const uint16_t* mask_row = emb_table + static_cast<size_t>(cfg_.mask_token_id) * H;
         for (uint32_t t = 1; t < B; ++t) {
@@ -1356,6 +1518,10 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
         if (!cuda_copy_h2d_async(d_emb_bf16_, h_emb_, static_cast<uint64_t>(B) * H * sizeof(uint16_t), stream, err))
             return false;
         mask_init_emb_key_ = static_cast<const void*>(emb_table);
+    } else if (unified_embed_ok) {
+        if (!kernels::spec_fold_df2_load_anchor_embed_dev(unified_embed_mapped_dev_, d_anchor_pos_ + 1,
+                                                          d_emb_bf16_, H, cfg_.vocab_size, stream, err))
+            return false;
     } else {
         if (!cuda_copy_h2d_async(d_emb_bf16_, h_emb_, static_cast<uint64_t>(H) * sizeof(uint16_t), stream, err))
             return false;
@@ -1424,19 +1590,43 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
     }
 
     // Track C2: Fuse deferred commit (1..8 rows) directly into the draft() CUDA Graph!
-    const bool fused_commit = (pending_commit_.count > 0u && pending_commit_.count <= 8u);
-    if (fused_commit) {
+    // Wave 5C: an armed unified round publishes the meta on-device (d_commit_meta_, written by the
+    // previous round's spec-fold accept kernel); consume it as fused_commit without touching the
+    // host pending_commit_ mirror -- the device slot is authoritative and the ctrl-slab upload
+    // below must not clobber it with stale pinned bytes.
+    const bool unified_armed = unified_reseed_armed_;
+    const bool fused_commit = unified_armed || (pending_commit_.count > 0u && pending_commit_.count <= 8u);
+    if (fused_commit && !unified_armed) {
         *h_commit_meta_ = pending_commit_;
         pending_commit_ = {};
     } else if (pending_commit_.count > 8u) {
         if (!flush_pending_commit(stream, err)) return false;
     }
+    if (unified_armed) {
+        unified_reseed_armed_ = false;  // one-shot: consumed by this draft()
+        // Wave 5C: the host mirror of the device meta is consumed together with it (the fused
+        // commit kernels below read d_commit_meta_ on-device).
+        pending_commit_ = {};
+    }
 
     // Upload anchor_pos + commit_meta + stoch_params + tree_cfg in ONE contiguous H2D DMA!
-    const uint64_t ctrl_h2d_bytes = (stochastic && gpu_sel_active)
-                                        ? (768ull + sizeof(DraftTreeConfig))
-                                        : (fused_commit ? (256ull + sizeof(DFlashCommitMeta)) : (2ull * sizeof(int32_t)));
-    if (!cuda_copy_h2d_async(d_anchor_pos_, h_anchor_pos_, ctrl_h2d_bytes, stream, err)) return false;
+    if (unified_armed) {
+        // Wave 5C: anchor_pos / commit meta / stoch base_pos are already correct on-device (the
+        // spec-fold accept kernel wrote them with the same values this round would upload). Only
+        // the host-shaped stochastic fields (seed/temp/top_p/eff_k/betas) and the tree cfg still
+        // need an upload; h_stoch_params_.base_pos == pos is the value the kernel published, so
+        // the [512..576) re-upload cannot clobber it. Greedy armed rounds upload nothing.
+        if (stochastic && gpu_sel_active) {
+            const uint64_t stoch_tree_bytes = (768ull + sizeof(DraftTreeConfig)) - 512ull;
+            if (!cuda_copy_h2d_async(d_stoch_params_, h_stoch_params_, stoch_tree_bytes, stream, err))
+                return false;
+        }
+    } else {
+        const uint64_t ctrl_h2d_bytes = (stochastic && gpu_sel_active)
+                                            ? (768ull + sizeof(DraftTreeConfig))
+                                            : (fused_commit ? (256ull + sizeof(DFlashCommitMeta)) : (2ull * sizeof(int32_t)));
+        if (!cuda_copy_h2d_async(d_anchor_pos_, h_anchor_pos_, ctrl_h2d_bytes, stream, err)) return false;
+    }
 
     const void* g_pen_ids = (stochastic && gpu_sel_active) ? static_cast<const void*>(pen_ids_dev) : nullptr;
     const void* g_pen_cnt = (stochastic && gpu_sel_active) ? static_cast<const void*>(pen_counts_dev) : nullptr;
@@ -1486,7 +1676,7 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                 (target_w.lm_head.bf16_ref == nullptr) && !target_w.lm_head.is_nvfp4() &&
                 ((target_w.lm_head.cols & 1023u) == 0u) &&
                 (dflash2_kernels::topk_logprobs_scratch_floats(B, cfg_.vocab_size, DraftPosDist::kMaxK) >=
-                 static_cast<uint64_t>(D1) * 104ull * 34ull);
+                 ops::draft_lmhead_scratch_floats(D1));
 
             // Zero-VRAM FP16 activation aliases reusing unused d_up_ / d_gate_ and in-place FP16 intermediates!
             uint16_t* d_xn_f16 = fast_tc ? reinterpret_cast<uint16_t*>(d_up_) : nullptr;
@@ -1581,7 +1771,8 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                 const auto& L = layers_[l];
 
                 const bool fused_conv_dyn_a =
-                    fast_tc && (cfg_.conv_group_size == 32u) && ((groups & 3u) == 0u) && (L.conv_a_fp4.rows == 4u * groups);
+                    fast_tc && (cfg_.conv_group_size == 32u || cfg_.conv_group_size == 16u) && ((groups & 3u) == 0u) &&
+                    (L.conv_a_fp4.rows == 4u * groups);
                 if (fast_tc) {
                     if (fused_conv_dyn_a) {
                         if (!dflash2_kernels::df2_nvfp4_conv_dyn_f16in_f16out(
@@ -1648,7 +1839,8 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                 const float* next_ln = is_last ? norm_ : layers_[l + 1u].input_ln;
                 const uint32_t out_row_start = is_last ? 1u : 0u;
                 const bool fused_conv_dyn_f =
-                    fast_tc && (cfg_.conv_group_size == 32u) && ((groups & 3u) == 0u) && (L.conv_f_fp4.rows == 4u * groups);
+                    fast_tc && (cfg_.conv_group_size == 32u || cfg_.conv_group_size == 16u) && ((groups & 3u) == 0u) &&
+                    (L.conv_f_fp4.rows == 4u * groups);
                 if (fast_tc) {
                     if (fused_conv_dyn_f) {
                         if (!dflash2_kernels::df2_nvfp4_conv_dyn_f16in_f16out(
@@ -1747,8 +1939,8 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                 if (stochastic) {
                     if (!dflash2_kernels::lazy_sample_candidate_path(
                             d_cand_ids_, d_cand_lp_, d_cand_lse_, d_sel_h_out_,
-                            static_cast<const uint16_t*>(d_pred_cb_mapped_),
-                            static_cast<const uint16_t*>(d_succ_cb_mapped_),
+                            selector_pred_cb_dev(),
+                            selector_succ_cb_dev(),
                             d_anchor_pos_ + 1, d_stoch_params_, pen_ids_dev, pen_counts_dev,
                             D1, cand_stride, cfg_.selector_rank, cfg_.vocab_size,
                             d_out_draft_, d_out_probs_, d_draft_dists_, stream, err,
@@ -1762,8 +1954,8 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                 } else {
                     if (!dflash2_kernels::lazy_select_candidate_path(
                             d_cand_ids_, d_cand_lp_, d_sel_h_out_,
-                            static_cast<const uint16_t*>(d_pred_cb_mapped_),
-                            static_cast<const uint16_t*>(d_succ_cb_mapped_),
+                            selector_pred_cb_dev(),
+                            selector_succ_cb_dev(),
                             d_anchor_pos_ + 1, D1, cfg_.selector_top_k, cfg_.selector_rank, cfg_.vocab_size,
                             d_out_draft_, d_out_probs_, stream, err,
                             reanchor_active ? 2u : 0u, d_out_conf_, d_out_conf_exp_)) {
@@ -1906,6 +2098,7 @@ bool DFlash2Drafter::save_ring_checkpoint(std::vector<uint8_t>& out_bytes, void*
 bool DFlash2Drafter::restore_ring_checkpoint(const std::vector<uint8_t>& bytes, void* stream, std::string& err) {
     shadow_sam_.reset();
     pending_commit_ = {};
+    disarm_unified_reseed();
     if (!loaded_) return true;
     if (bytes.size() != ring_total_bytes_) {
         err = "dflash2: ring checkpoint size mismatch";

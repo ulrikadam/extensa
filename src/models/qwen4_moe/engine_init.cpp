@@ -1,13 +1,17 @@
 #include "extensa/models/qwen4_moe/engine.hpp"
+#include "engine_internal.hpp"
 
 #include "extensa/core/assert.hpp"
 #include "extensa/core/auto_config.hpp"
 #include "extensa/core/win_compat.hpp"
 #include "extensa/models/qwen4_moe/ops.hpp"
+#include "extensa/models/qwen4_moe/w5_fusions.hpp"
 #include "extensa/ops/gemv.hpp"
 #include "extensa/ops/philox.hpp"
 #include "extensa/server/json_grammar.hpp"
 #include "extensa/server/tool_choice.hpp"
+
+#include <cuda_runtime_api.h>
 
 #include <algorithm>
 #include <atomic>
@@ -15,6 +19,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -28,6 +33,129 @@
 #endif
 
 namespace extensa::models::qwen4_moe {
+
+// Wave 5B: EXTENSA_W5_F1..F6 switches -- parsed EXACTLY ONCE by w5_fusions_init() (called from
+// Qwen4Engine::init); the token loop only reads the cached struct. unset/empty = off, "0" = off.
+namespace {
+bool read_w5_env(const char* name) {
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') return false;
+    return std::atoi(v) != 0;
+}
+}  // namespace
+
+const W5FusionSwitches& w5_fusion_switches() {
+    static const W5FusionSwitches switches{
+        read_w5_env("EXTENSA_W5_F1"), read_w5_env("EXTENSA_W5_F2"),
+        read_w5_env("EXTENSA_W5_F3"), read_w5_env("EXTENSA_W5_F4"),
+        read_w5_env("EXTENSA_W5_F5"), read_w5_env("EXTENSA_W5_F6"),
+    };
+    return switches;
+}
+
+void w5_fusions_init() {
+    (void) w5_fusion_switches();
+}
+
+bool unified_spec_graph_enabled() {
+    static const bool enabled = read_w5_env("EXTENSA_UNIFIED_SPEC_GRAPH");
+    return enabled;
+}
+
+void unified_spec_graph_init() {
+    (void) unified_spec_graph_enabled();
+}
+
+// Wave 5C eligibility: one comment per condition. Every condition mirrors a guard the legacy
+// accept path already enforces, so a unified round can never accept differently from legacy.
+bool unified_spec_graph_eligible(const UnifiedSpecGraphInputs& in) {
+    // all_vram large-Blackwell decode: the same guard the flat decode/verify graphs use; hybrid
+    // (8 GB RTX 5060) and small-GPU setups keep the legacy path bit-identically.
+    if (!in.all_vram_large_blackwell) return false;
+    // DFlash2 drafter active: the unified tail reseeds the drafter's commit meta / anchor pos /
+    // stochastic base_pos device slots; without a drafter there is nothing to reseed.
+    if (!in.drafter_active) return false;
+    // No grammar / tool_choice constraint: constrained rounds run the host top-64 selectors.
+    if (in.constrained) return false;
+    // No host repetition penalty: a GPU-applied penalty (gpu_rep_pen_applied) is already folded
+    // into d_logits_ before accept, but a host-side penalty cannot be expressed device-indirectly.
+    if (in.host_rep_pen) return false;
+    // Not EXTENSA_SPEC_RELAXED: the entropy-gated relaxed greedy path has its own accept kernel.
+    if (in.greedy_relaxed) return false;
+    // The GPU accept verify slots (result + draft ids) must be allocated (drafter builds only).
+    if (!in.gpu_accept_ready) return false;
+    // A stochastic draft's proposal distributions must be on-device (GPU selector ran); a CPU
+    // fallback draft keeps the legacy host rejection sampler.
+    if (!in.stoch_dists_ready) return false;
+    // FP16 GDN state only: the spec-fold GDN commit variants are the f16 / f16_inline pair.
+    if (!in.gdn_fp16_state) return false;
+    // The QSA launcher captures rope_delta by value. Only zero is replay-safe across requests.
+    if (in.dynamic_rope) return false;
+    // Greedy + ReAnchor conflict: the legacy greedy ReAnchor recorder reads the host argmax D2H,
+    // which the unified path does not perform; those rounds stay legacy.
+    if (in.greedy_reanchor_conflict) return false;
+    // eff_k <= 64: the GPU top-k target rows fit the V x eff_k scratch the fold kernels read.
+    if (in.eff_k == 0u || in.eff_k > 64u) return false;
+    // V <= 16: VerifyAcceptParams.verify_ids holds exactly kMaxVerifyWindow (16) rows.
+    if (in.V == 0u || in.V > 16u) return false;
+    return true;
+}
+
+// Wave 5C: pure-host fill of one host-pinned VerifyAcceptParams. Field-for-field the scalars the
+// legacy greedy host loop and verify_accept_stochastic_batch_ex receive, so the spec-fold kernels
+// reproduce the legacy accept math bit-exactly (same Philox counters, same clamps).
+void unified_spec_fill_params(kernels::VerifyAcceptParams& p,
+                              uint64_t seed,
+                              int32_t base_pos,
+                              uint32_t V,
+                              uint32_t V_A,
+                              uint32_t V_B,
+                              uint32_t eff_k,
+                              uint32_t max_accept,
+                              uint32_t branch_split,
+                              bool has_stoch_draft,
+                              bool use_block_verify,
+                              float temperature,
+                              float top_p,
+                              float spec_relaxed_tau,
+                              float spec_relaxed_entropy,
+                              int32_t eos_id,
+                              int32_t eot_id,
+                              int32_t stop_tool_close_id,
+                              const int32_t* verify_ids,
+                              const TreeSpecDesc& tree) {
+    p = kernels::VerifyAcceptParams{};
+    p.seed = seed;
+    p.base_pos = base_pos;
+    p.V = V;
+    p.V_A = V_A;
+    p.V_B = V_B;
+    p.eff_k = eff_k;
+    p.max_accept = max_accept;
+    p.branch_split = branch_split;
+    p.has_stoch_draft = has_stoch_draft ? 1u : 0u;
+    p.use_block_verify = use_block_verify ? 1u : 0u;
+    p.greedy_relaxed = 0u;  // eligibility excludes the relaxed path
+    p.branch_b_dist_src = 0u;  // Branch-B q lookup uses the c-1 slot offset (legacy default)
+    p.temperature = temperature;
+    p.top_p = top_p;
+    p.spec_relaxed_tau = spec_relaxed_tau;
+    p.spec_relaxed_entropy = spec_relaxed_entropy;
+    p.eos_id = eos_id;
+    p.eot_id = eot_id;
+    p.stop_tool_close_id = stop_tool_close_id;
+    p.flags = 1u;  // also publish DFlashCommitMeta + anchor_pos + stoch base_pos (device slots)
+    for (uint32_t i = 0; i < 16; ++i) p.verify_ids[i] = verify_ids[i];
+    p.tree = tree;
+}
+
+// Host-side mirror of kernels::detail::qsa_rope_theta_scale_arg (ops_common.cuh): the QSA RoPE
+// theta scale spec_fold_qsa_compact_and_append_all_layers_dev must receive (NOT raw rope_theta).
+float unified_spec_qsa_theta_scale(double rope_theta, uint32_t n_rot) {
+    if (n_rot == 64u && std::fabs(rope_theta - 1e7) < 1e-3) return -1.0f;
+    return static_cast<float>(std::pow(rope_theta, -2.0 / static_cast<double>(n_rot)));
+}
+
 
 void compute_ple_row_ids(int32_t tok,
                          int32_t prev1,
@@ -104,6 +232,18 @@ uint32_t compute_promo_burst_limit(float round_miss_rate,
     return std::min<uint32_t>(target, max_burst);
 }
 
+// High-RAM PLE policy: hosts with >= 48 GiB total RAM (and >= 32 GiB currently available) and RAM-resident
+// (non-mmap) experts read the 19 GiB PLE table through the OS page cache (buffered io_uring) and use a 256 MiB
+// direct-mapped row cache. Smaller or memory-pressured hosts (16-32 GiB laptops) and file-backed mmap expert stores
+// keep O_DIRECT + the 8/64 MiB defaults so page cache never competes with expert pages. Called by main.cpp (PLE open
+// mode) and Qwen4Engine::init (row cache size).
+bool high_ram_ple_host(bool experts_file_backed) {
+    if (experts_file_backed) return false;
+    uint64_t mem_tot = 0, mem_avail = 0, swap_free = 0;
+    compat::query_host_mem_bytes(mem_tot, mem_avail, swap_free);
+    return high_ram_ple_policy(mem_tot, mem_avail, experts_file_backed);
+}
+
 uint32_t default_ple_cache_mb_for_host_ram(uint64_t total_host_ram_bytes) {
     return (total_host_ram_bytes >= PleCacheLayout::kHighRamThresholdBytes)
                ? PleCacheLayout::kHighRamDefaultMb
@@ -133,6 +273,34 @@ void Qwen4Engine::release() {
         std::string ignore_err;
         (void) cuda_stream_sync(stream_, ignore_err);
     }
+    if (moe_aux_stream_) {
+        std::string ignore_err;
+        (void) cuda_stream_sync(moe_aux_stream_, ignore_err);
+    }
+    // Wave 5C unified spec graph teardown: destroy cached tail graphs + free the switch-only slots.
+    if (unified_spec_graph_enabled() && (w5c_unified_rounds_ != 0u || w5c_graph_captures_ != 0u)) {
+        std::fprintf(stderr, "[extensa] unified spec graph: rounds=%llu captures=%llu\n",
+                     static_cast<unsigned long long>(w5c_unified_rounds_),
+                     static_cast<unsigned long long>(w5c_graph_captures_));
+    }
+    w5c_unified_rounds_ = 0;
+    for (auto& slot : w5c_graph_slots_) {
+        if (slot.exec) { cuda_graph_exec_destroy(slot.exec); slot.exec = nullptr; }
+        slot.capture_failed = false;
+    }
+    w5c_graph_captures_ = 0;
+    w5c_unified_ready_ = false;
+    d_w5c_params_ = nullptr;
+    d_w5c_qsa_descs_ = nullptr;
+    if (w5c_emb_mapped_) {
+        (void) cudaHostUnregister(w5c_emb_mapped_);
+        w5c_emb_mapped_ = nullptr;
+    }
+    if (h_w5c_params_ && drafter_ != nullptr) {
+        drafter_->disarm_unified_reseed();
+        drafter_->set_unified_embed_table(nullptr);
+    }
+    if (h_w5c_params_) { cuda_free_pinned_small(h_w5c_params_); h_w5c_params_ = nullptr; }
     commit_pending_ = false;
     decode_graphs_.release();
     vision_.release();
@@ -149,6 +317,10 @@ void Qwen4Engine::release() {
     if (ev_pcie_dma_done_) { cuda_event_destroy(ev_pcie_dma_done_); ev_pcie_dma_done_ = nullptr; }
     if (ev_commit_fork_) { cuda_event_destroy(ev_commit_fork_); ev_commit_fork_ = nullptr; }
     if (ev_commit_done_) { cuda_event_destroy(ev_commit_done_); ev_commit_done_ = nullptr; }
+    if (ev_moe_fork_) { cuda_event_destroy(ev_moe_fork_); ev_moe_fork_ = nullptr; }
+    if (ev_moe_join_) { cuda_event_destroy(ev_moe_join_); ev_moe_join_ = nullptr; }
+    if (ev_ple_h2d_) { cuda_event_destroy(ev_ple_h2d_); ev_ple_h2d_ = nullptr; }
+    ple_h2d_recorded_ = false;  // stream_ was synced above: no H2D from h_b_ple_fp8_ is in flight
     if (ev_arm_start_) { cuda_event_destroy(ev_arm_start_); ev_arm_start_ = nullptr; }
     if (ev_arm_end_) { cuda_event_destroy(ev_arm_end_); ev_arm_end_ = nullptr; }
     arm_probe_pending_ = false;
@@ -159,6 +331,7 @@ void Qwen4Engine::release() {
         if (ps.ev_done) { cuda_event_destroy(ps.ev_done); ps.ev_done = nullptr; }
         ps.active = false;
     }
+    if (moe_aux_stream_) { cuda_stream_destroy(moe_aux_stream_); moe_aux_stream_ = nullptr; }
     if (commit_stream_) { cuda_stream_destroy(commit_stream_); commit_stream_ = nullptr; }
     if (copy_stream_) { cuda_stream_destroy(copy_stream_); copy_stream_ = nullptr; }
     if (stream_) {
@@ -169,6 +342,41 @@ void Qwen4Engine::release() {
         cuda_free_pinned_small(h_pinned_block_);
         h_pinned_block_ = nullptr;
     }
+    h_kv_page_ptrs_ = nullptr;
+    h_idx_page_ptrs_ = nullptr;
+    h_b_ids_ = nullptr;
+    h_b_weights_ = nullptr;
+    h_b_slot_ptrs_ = nullptr;
+    h_b_hit_weights_ = nullptr;
+    h_g_unique_slots_ = nullptr;
+    h_g_unique_off_ = nullptr;
+    h_g_unique_cnt_ = nullptr;
+    h_g_pair_tok_ = nullptr;
+    h_g_pair_w_ = nullptr;
+    h_p_unique_slots_ = nullptr;
+    h_p_unique_off_ = nullptr;
+    h_p_unique_cnt_ = nullptr;
+    h_p_pair_tok_ = nullptr;
+    h_p_pair_w_ = nullptr;
+    h_verify_argmax_ids_ = nullptr;
+    h_verify_res_ = nullptr;
+    h_verify_draft_ids_ = nullptr;
+    h_b_mixed_ = nullptr;
+    h_b_cpu_out_ = nullptr;
+    h_b_q8_pkt_ = nullptr;
+    h_b_cpu_out_f16_ = nullptr;
+    h_b_emb_ = nullptr;
+    h_b_ple_fp8_ = nullptr;
+    h_router_ids_ = nullptr;
+    h_router_weights_ = nullptr;
+    h_argmax_id_ = nullptr;
+    h_slot_ptrs_ = nullptr;
+    h_hit_weights_ = nullptr;
+    h_mixed_ = nullptr;
+    h_cpu_moe_out_ = nullptr;
+    h_ple_fp8_ = nullptr;
+    h_promo_bounce_ = nullptr;
+    for (auto& ps : promo_ring_) ps.h_bounce = nullptr;
     release_mega_host();
     if (h_prefill_cpu_mixed_) {
         cuda_free_pinned_small(h_prefill_cpu_mixed_);
@@ -214,8 +422,126 @@ void Qwen4Engine::release() {
     in_place_round_promos_.clear();
     d_decode_pcie_stage_ = nullptr;
     d_p_unique_slots_ = nullptr;
+    d_p_unique_off_ = nullptr;
+    d_p_unique_cnt_ = nullptr;
+    d_p_pair_tok_ = nullptr;
+    d_p_pair_w_ = nullptr;
+    d_expert_to_slot_ = nullptr;
+    d_num_unique_hits_ = nullptr;
+    d_state_base_ = nullptr;
+    d_small_state_base_ = nullptr;
+    d_idx_tail_base_ = nullptr;
+    d_gdn_state_.fill(nullptr);
+    d_gdn_conv_hist_.fill(nullptr);
+    d_ple_hist_ = nullptr;
+    d_idx_tail_.fill(nullptr);
+    d_kv_page_ptrs_ = nullptr;
+    d_idx_page_ptrs_ = nullptr;
+    d_emb_bf16_ = nullptr;
+    d_R_ = nullptr;
+    d_xn_ = nullptr;
+    d_hc_lo_ = nullptr;
+    d_hc_gate_ = nullptr;
+    d_hc_inject_ = nullptr;
+    d_mixed_ = nullptr;
+    d_block_out_ = nullptr;
+    d_w5_f1_r_ = nullptr;
+    d_w5_f1_inj_ = nullptr;
+    d_w5_router_done_ = nullptr;
+    d_ple_raw_fp8_ = nullptr;
+    d_ple_emb_ = nullptr;
+    d_ple_key_raw_ = nullptr;
+    d_ple_key_ = nullptr;
+    d_ple_val_ = nullptr;
+    d_ple_query_ = nullptr;
+    d_ple_gated_ = nullptr;
+    d_ple_norm_ = nullptr;
+    d_gdn_qkv_in_ = nullptr;
+    d_gdn_qkv_ = nullptr;
+    d_gdn_z_ = nullptr;
+    d_gdn_alpha_ = nullptr;
+    d_gdn_beta_in_ = nullptr;
+    d_gdn_gate_ = nullptr;
+    d_gdn_beta_ = nullptr;
+    d_gdn_attn_ = nullptr;
+    d_gdn_out_ = nullptr;
+    d_qsa_qfull_ = nullptr;
+    d_qsa_k_ = nullptr;
+    d_qsa_v_ = nullptr;
+    d_qsa_q_ = nullptr;
+    d_qsa_attn_ = nullptr;
+    d_idx_qk_ = nullptr;
+    d_idx_cells_ = nullptr;
+    d_router_logits_ = nullptr;
+    d_router_ids_ = nullptr;
+    d_router_weights_ = nullptr;
+    d_shared_gate_ = nullptr;
+    d_shared_up_ = nullptr;
+    d_shared_inter_ = nullptr;
+    d_shared_out_ = nullptr;
+    d_shared_gate_scalar_ = nullptr;
+    d_moe_inter_ = nullptr;
+    d_slot_ptrs_ = nullptr;
+    d_hit_weights_ = nullptr;
+    d_cpu_moe_out_ = nullptr;
+    d_miss_staging_ = nullptr;
+    d_logits_ = nullptr;
+    logits_alloc_bytes_ = 0;
+    d_argmax_id_ = nullptr;
+    d_verify_idx_tail_snaps_.fill(nullptr);
+    d_verify_gdn_conv_in_ = nullptr;
+    d_verify_ple_norm_ = nullptr;
+    d_verify_gdn_qkv_ = nullptr;
+    d_gdn_conv_w_ptrs_ = nullptr;
+    d_verify_gdn_gate_ = nullptr;
+    d_verify_gdn_beta_ = nullptr;
+    d_verify_qsa_idx_k_ = nullptr;
+    d_verify_argmax_ids_ = nullptr;
+    d_verify_res_ = nullptr;
+    d_verify_draft_ids_ = nullptr;
+    d_pen_ids_ = nullptr;
+    d_pen_counts_ = nullptr;
+    d_b_moe_inter_ = nullptr;
+    d_g_unique_slots_ = nullptr;
+    d_g_unique_off_ = nullptr;
+    d_g_unique_cnt_ = nullptr;
+    d_g_pair_tok_ = nullptr;
+    d_g_pair_w_ = nullptr;
+    d_x_bf16_scratch_ = nullptr;
+    d_b_emb_bf16_ = nullptr;
+    d_b_ple_fp8_ = nullptr;
+    d_b_R_ = nullptr;
+    d_b_xn_ = nullptr;
+    d_b_hc_lo_ = nullptr;
+    d_b_hc_gate_ = nullptr;
+    d_b_hc_inject_ = nullptr;
+    d_b_w5_f1_r_ = nullptr;
+    d_b_w5_f1_inj_ = nullptr;
+    d_b_mixed_ = nullptr;
+    d_b_block_out_ = nullptr;
+    d_b_tmp8192_ = nullptr;
+    d_b_tmp4096_ = nullptr;
+    d_b_tmp2048_ = nullptr;
+    d_b_tmp512_ = nullptr;
+    d_b_tmp512_b_ = nullptr;
+    d_b_tmp512_c_ = nullptr;
+    d_b_small_a_ = nullptr;
+    d_b_small_b_ = nullptr;
+    d_b_router_ids_ = nullptr;
+    d_b_router_weights_ = nullptr;
+    d_b_slot_ptrs_ = nullptr;
+    d_b_hit_weights_ = nullptr;
+    d_b_q8_pkt_ = nullptr;
+    state_zero_bytes_ = 0;
+    gdn_state_total_bytes_ = 0;
+    small_state_bytes_ = 0;
+    idx_tail_total_bytes_ = 0;
     runtime_vram_.release();
     vk_igpu_.release();
+    // Join the PLE page-cache warmer and drop its mappings before releasing the weights: idle-sleep teardown/wake
+    // never races a thread, and a Qwen4Weights reused with direct_ple_explicit=true never keeps stale RAM mappings
+    // (init() re-opens and re-probes them when the RAM-resident policy still applies).
+    if (w_ != nullptr) w_->ple.close_ram_mappings();
     w_ = nullptr;
     drafter_ = nullptr;
 }
@@ -226,17 +552,46 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
                        DFlash2Drafter* drafter,
                        uint64_t vram_headroom_mib,
                        uint32_t ple_cache_mb,
-                       bool q4_kv) {
+                       bool q4_kv,
+                       bool direct_ple_explicit) {
     using S = Qwen4A3BShape;
     release();
     w_ = weights;
     drafter_ = (drafter && drafter->is_loaded()) ? drafter : nullptr;
     max_ctx_ = max_ctx;
     q4_kv_ = q4_kv || (w_ != nullptr && w_->q4_kv);
+    // Wave 5B: read EXTENSA_W5_F1..F6 once here (before any W5 scratch allocation); never in the loop.
+    w5_fusions_init();
+    // Wave 5C: read EXTENSA_UNIFIED_SPEC_GRAPH once here (same discipline); never in the loop.
+    unified_spec_graph_init();
+
+    // Prime the shared draft settings before either cost model runs.
+    adaptive_v_mode_ = SpecCostModel::adaptive_v_mode();
+    draft_scale_ = draft_shaping_scale();
+    draft_top_p_ = draft_shaping_top_p();
+    trim_override_ = all_vram_trim_override();
+    (void) ReAnchorState::enabled();
+    sam_skip_on_ = SamSkipController::env_enabled();
+    sam_min_match_ = SamSkipController::env_min_match();
+    sam_min_explicit_ = SamSkipController::env_min_match_explicit();
+    if (!spec_relaxed_override_) spec_relaxed_ = spec_relaxed_from_env();
+    // Even an empty override disables automatic vocabulary expansion.
+    draft_vocab_explicit_ = std::getenv("EXTENSA_DRAFT_VOCAB") != nullptr;
+    if (const char* e = std::getenv("EXTENSA_DETERMINISTIC_PREFILL"); e && e[0] != '\0') {
+        deterministic_prefill_ = std::atoi(e) != 0;
+    }
 
     if (!cuda_stream_create(stream_, err)) return false;
     if (!cuda_stream_create(copy_stream_, err)) return false;
     if (!cuda_stream_create(commit_stream_, err)) return false;
+    // Prime the per-device large-Blackwell grid hint unconditionally (the drafter and screened lm_head paths also
+    // prime it, but no-drafter + unscreened runs would otherwise keep the small HC grid on RTX 5090-class GPUs).
+    ops::cache_decode_grid_hint();
+    suffix_cache_.cache_env_setting();
+    (void) device_join_spin_us();
+    (void) ops::moe_stream8_enabled();
+    (void) ops::pdl_early_trigger_enabled();
+    (void) ops::lmhead_topk_pipe_enabled();
     if (!cuda_event_create(ev_router_, err)) return false;
     if (!cuda_event_create(ev_a_, err)) return false;
     if (!cuda_event_create(ev_b_, err)) return false;
@@ -248,6 +603,14 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     if (!cuda_event_create_disable_timing(ev_pcie_dma_done_, err)) return false;
     if (!cuda_event_create_disable_timing(ev_commit_fork_, err)) return false;
     if (!cuda_event_create_disable_timing(ev_commit_done_, err)) return false;
+    // Shared-expert graph branch stream/events: large Blackwell only (never created on 8 GB hybrid GPUs).
+    if (ops::large_blackwell_decode()) {
+        if (!cuda_stream_create(moe_aux_stream_, err)) return false;
+        if (!cuda_event_create_disable_timing(ev_moe_fork_, err)) return false;
+        if (!cuda_event_create_disable_timing(ev_moe_join_, err)) return false;
+    }
+    if (!cuda_event_create_disable_timing(ev_ple_h2d_, err)) return false;
+    ple_h2d_recorded_ = false;
     if (!cuda_event_create(ev_arm_start_, err)) return false;
     if (!cuda_event_create(ev_arm_end_, err)) return false;
     arm_probe_pending_ = false;
@@ -269,7 +632,7 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
         }
     }
     cpu_pool_.init(cpu_threads);
-    const uint64_t slot_bytes = w_->expert_layout.slot_bytes;
+    const uint64_t slot_bytes = (w_ != nullptr) ? w_->expert_layout.slot_bytes : S::kExpertSlotBytes;
     // Deliverable 3: Best-effort 2 MiB Transparent Hugepages (EXTENSA_CPU_THP=1 default) on RAM expert arena.
     if (w_ != nullptr && w_->pinned_experts.host_base() != nullptr && !w_->pinned_experts.is_file_backed()) {
         (void) w_->pinned_experts.apply_cpu_thp(cpu_thp_enabled());
@@ -329,8 +692,19 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
             if (free_b >= need_all) will_all_vram = true;
         }
     }
-    const uint64_t logits_bytes =
-        align_up(static_cast<uint64_t>(drafter_ ? kMaxLogitsRows : 1u) * S::kVocabSize * sizeof(float), 256);
+    // d_logits_ doubles as the screened greedy lm_head scratch. Drafter builds (8 rows, 7.58 MiB) always fit it;
+    // the 1-row no-drafter buffer (993 KB) is widened to the B=1 screen scratch (~1.5 MiB) ONLY on large-Blackwell
+    // all_vram GPUs, so hybrid / 8 GB plans (RTX 5060 Laptop) allocate exactly the same bytes as before.
+    const uint64_t base_logits_bytes =
+        static_cast<uint64_t>(drafter_ ? kMaxLogitsRows : 1u) * S::kVocabSize * sizeof(float);
+    const bool widen_logits_for_b1_screen = (ops::large_blackwell_decode() && drafter_ == nullptr &&
+                                             will_all_vram && ops::screened_lmhead_enabled() && !blas_.is_sm61());
+    logits_alloc_bytes_ = static_cast<size_t>(
+        widen_logits_for_b1_screen
+            ? std::max<uint64_t>(base_logits_bytes,
+                                 ops::gemv_q6_lmhead_screen_scratch_bytes(S::kVocabSize, S::kHiddenSize, 1u))
+            : base_logits_bytes);
+    const uint64_t logits_bytes = align_up(static_cast<uint64_t>(logits_alloc_bytes_), 256);
     const bool want_decode_pcie_stage = (drafter_ != nullptr && decode_pcie_min_cnt_ > 0u && !will_all_vram);
     const uint32_t max_aliased_stage_slots = static_cast<uint32_t>(logits_bytes / slot_bytes);
     // Reclaim V2: alias d_decode_pcie_stage_ inside lifetime-disjoint d_logits_ (7.58 MiB when drafter active).
@@ -368,7 +742,34 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
         verify_misc_bytes) : logits_bytes;
     // Stage 4 R2+R3+R5 + Reclaim V2: Exact scratch sizing (~4.68 MiB non-verify scratch used -> 4.875 MiB cap with >=240 KiB margin).
     const uint64_t base_scratch_bytes = vram_reclaim_ ? (4992ull << 10) : (6656ull << 10);
-    const uint64_t scratch_bytes = base_scratch_bytes + idx_scores_bytes + verify_extra_bytes;
+    // Wave 5B Gate-1 B1: budget the W5 scratch buffers that section 3 allocates from runtime_vram_
+    // ONLY when their switch is on (F1 ping-pong R/inject pair at kHcStreamDim/kHcCount, F2 router
+    // retirement counter). Each goes through runtime_vram_.alloc(..., 256) / alloc_f32, so budget
+    // every buffer with align_up(..., 256). All switches off -> 0 B delta (byte-identical budget).
+    // F3..F6 reuse existing decode scratch buffers and need no dedicated allocation (see
+    // w5_fusions.hpp); the F6 screened lm_head chain fits the already-sized d_logits_ screen scratch.
+    const auto& w5sw = w5_fusion_switches();
+    const bool budget_f1 = w5sw.f1 && ops::large_blackwell_decode();
+    const bool budget_f2 = w5sw.f2 && ops::large_blackwell_decode();
+    // The expert cache is sized after the runtime arena. Budget from the same
+    // estimate as the flat path, then require actual capacity before allocating.
+    const bool budget_w5c = unified_spec_graph_enabled() && drafter_ && will_all_vram &&
+                            gdn_state_fp16_ && !w_->sc6_outlier_count && ops::large_blackwell_decode();
+    const uint64_t w5_scratch_bytes =
+        (budget_f1
+             ? (align_up(static_cast<uint64_t>(S::kHcStreamDim) * sizeof(float), 256) +
+                align_up(static_cast<uint64_t>(S::kHcCount) * sizeof(float), 256) +
+                align_up(8ull * S::kHcStreamDim * sizeof(float), 256) +
+                align_up(8ull * S::kHcCount * sizeof(float), 256))
+             : 0ull) +
+        (budget_f2 ? align_up(static_cast<uint64_t>(4), 256) : 0ull) +
+        // Wave 5C: persistent VerifyAcceptParams slot + per-QSA-layer commit descriptors, allocated
+        // ONLY when EXTENSA_UNIFIED_SPEC_GRAPH is on (zero VRAM delta when off).
+        (budget_w5c
+             ? (align_up(static_cast<uint64_t>(sizeof(kernels::VerifyAcceptParams)), 256) +
+                align_up(static_cast<uint64_t>(S::kNumQsaLayers) * sizeof(kernels::QsaLayerCommitDesc), 256))
+             : 0ull);
+    const uint64_t scratch_bytes = base_scratch_bytes + idx_scores_bytes + verify_extra_bytes + w5_scratch_bytes;
     const uint64_t total_runtime = total_state_bytes + scratch_bytes;
 
     if (!runtime_vram_.init(total_runtime, err)) return false;
@@ -515,7 +916,7 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     d_cpu_moe_out_ = alloc_f32(S::kHiddenSize);
     d_miss_staging_ = nullptr;
 
-    d_logits_ = alloc_f32(static_cast<uint64_t>(drafter_ ? kMaxLogitsRows : 1u) * S::kVocabSize);
+    d_logits_ = static_cast<float*>(runtime_vram_.alloc(static_cast<uint64_t>(logits_alloc_bytes_), 256));
     d_argmax_id_ = static_cast<int32_t*>(runtime_vram_.alloc(sizeof(int32_t), 256));
 
     // Grouped GPU MoE scratch (B <= 16, topk=8 -> max 128 pairs).
@@ -619,6 +1020,56 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     d_b_hc_lo_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHcLowRank);
     d_b_hc_gate_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHcStreamDim);
     d_b_hc_inject_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHcCount);
+    // Wave 5B W5 scratch: allocated ONLY when the matching switch is on (zero VRAM delta when all off).
+    {
+        if (budget_f1) {
+            d_w5_f1_r_ = alloc_f32(S::kHcStreamDim);
+            d_w5_f1_inj_ = alloc_f32(S::kHcCount);
+            d_b_w5_f1_r_ = alloc_f32(8ull * S::kHcStreamDim);
+            d_b_w5_f1_inj_ = alloc_f32(8ull * S::kHcCount);
+        }
+        if (budget_f2) {
+            // Fused BF16 router retirement counter: the last CTA self-resets it to 0 (graph-replay
+            // safe), so it only needs to start at 0. Zero it once at alloc.
+            d_w5_router_done_ = static_cast<uint32_t*>(runtime_vram_.alloc(4, 256));
+            const uint32_t zero = 0;
+            if (!cuda_copy_h2d_async(d_w5_router_done_, &zero, sizeof(uint32_t), stream_, err)) return false;
+            if (!cuda_stream_sync(stream_, err)) return false;
+        }
+        if (budget_w5c && active_expert_slots_ >= S::kTotalExperts) {
+            // Wave 5C unified spec graph: persistent device params slot (ONE H2D per round) +
+            // per-QSA-layer commit descriptors for spec_fold_qsa_compact_and_append_all_layers_dev.
+            d_w5c_params_ = static_cast<kernels::VerifyAcceptParams*>(
+                runtime_vram_.alloc(sizeof(kernels::VerifyAcceptParams), 256));
+            d_w5c_qsa_descs_ = static_cast<kernels::QsaLayerCommitDesc*>(runtime_vram_.alloc(
+                static_cast<uint64_t>(S::kNumQsaLayers) * sizeof(kernels::QsaLayerCommitDesc), 256));
+            if (d_w5c_params_ == nullptr || d_w5c_qsa_descs_ == nullptr) {
+                err = "runtime_vram_ arena exhausted during init (used=" + std::to_string(runtime_vram_.used()) +
+                      ", cap=" + std::to_string(runtime_vram_.capacity()) + ")";
+                return false;
+            }
+            {
+                EXTENSA_ASSERT(d_verify_qsa_idx_k_ != nullptr);
+                std::array<kernels::QsaLayerCommitDesc, S::kNumQsaLayers> descs{};
+                // Fill once: KV page views, indexer K RMSNorm gammas, idx tails and saved verify
+                // indexer-K rows are stable for the session (same mapping the legacy per-layer loop uses).
+                uint32_t qsa_i = 0u;
+                for (uint32_t l = 0u; l < S::kNumLayers && qsa_i < S::kNumQsaLayers; ++l) {
+                    if (!w_->layers[l].is_qsa) continue;
+                    kernels::QsaLayerCommitDesc desc{};
+                    desc.kv = kv_view(qsa_i);
+                    desc.idx_k_ln = w_->layers[l].idx_k_ln;
+                    desc.idx_tail = reinterpret_cast<uint8_t*>(d_idx_tail_[qsa_i]);
+                    desc.saved_idx_k =
+                        d_verify_qsa_idx_k_ + static_cast<size_t>(qsa_i) * kMaxVerifyWindow * S::kIdxHeadDim;
+                    descs[qsa_i] = desc;
+                    ++qsa_i;
+                }
+                EXTENSA_ASSERT(qsa_i == S::kNumQsaLayers);
+                if (!cuda_copy_h2d(d_w5c_qsa_descs_, descs.data(), sizeof(descs), err)) return false;
+            }
+        }
+    }
     d_b_mixed_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHiddenSize);
     d_b_block_out_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHiddenSize);
     // Keep >= 1 MiB for gemv_q6_lmhead_argmax_batch (970 KB) and topk_batch_f32 (256 KB)!
@@ -668,6 +1119,29 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     h_g_pair_w_ = reinterpret_cast<float*>(hb + 54272);                                 // +5120 (1024 B)
     h_verify_res_ = reinterpret_cast<kernels::VerifyAcceptResult*>(hb + 61184);          // 256 B
     h_verify_argmax_ids_ = reinterpret_cast<int32_t*>(hb + 61440);                      // 64 B
+    if (d_w5c_params_) {
+        void* w5c_hp = nullptr;
+        if (!cuda_alloc_pinned_small(w5c_hp, sizeof(kernels::VerifyAcceptParams), err)) return false;
+        h_w5c_params_ = static_cast<kernels::VerifyAcceptParams*>(w5c_hp);
+        // The immutable BF16 weights outlive the engine. Map them in place instead of
+        // duplicating 970 MiB. Keep the legacy row upload if registration is unavailable.
+        auto& table = w_->host_embed_tokens;
+        if (table.size() == static_cast<size_t>(S::kVocabSize) * S::kHiddenSize) {
+            void* device = nullptr;
+            if (cudaHostRegister(table.data(), table.size() * sizeof(uint16_t), cudaHostRegisterMapped) == cudaSuccess) {
+                if (cudaHostGetDevicePointer(&device, table.data(), 0) == cudaSuccess) {
+                    w5c_emb_mapped_ = table.data();
+                } else {
+                    (void) cudaHostUnregister(table.data());
+                    device = nullptr;
+                }
+            }
+            if (!device) (void) cudaGetLastError();
+            drafter_->set_unified_embed_table(static_cast<const uint16_t*>(device));
+        }
+        w5c_reanchor_ = ReAnchorState::enabled();
+        w5c_unified_ready_ = true;
+    }
     h_verify_draft_ids_ = reinterpret_cast<int32_t*>(hb + 61568);                       // 64 B
     h_b_ple_fp8_ = hb + 65536;                                                          // 32 KB (16 * 2048)
     h_b_emb_ = reinterpret_cast<uint16_t*>(hb + 131072);                                // 128 KB
@@ -780,14 +1254,22 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
             device_expert_map_dirty_ = false;
         }
         heap_rebuild();
-        // B3: On 32+ GB GPUs with >= 1,024 surplus slots above all 10,240 experts, release the 16.88 GiB host
-        // expert arena immediately after VRAM upload and cap VRAM KV pages to surplus slots so resident experts
-        // are never evicted without host backing. (Keep host arena alive if any rare SC6 cpu-only outliers exist.)
-        if (w_->expert_cache_slots >= S::kTotalExperts + 1024u && w_->sc6_outlier_count == 0u) {
-            const uint32_t slots_pp = kv_slots_per_page();
-            const uint32_t surplus_pages = (w_->expert_cache_slots - S::kTotalExperts) / slots_pp;
-            vram_kv_page_cap_ = std::min<uint32_t>(vram_kv_page_cap_, surplus_pages);
-            w_->pinned_experts.release();
+        // B3: On 24+ GB GPUs with zero SC6 outliers and >= reserve surplus slots above all 10,240 experts,
+        // release the 16.88 GiB host expert arena immediately after VRAM upload and cap VRAM KV pages to
+        // (surplus - reserve) so the reserve stays free for GPU mega-batch prefill and vision encoding
+        // and resident experts are never evicted without host backing.
+        const uint32_t slots_pp = kv_slots_per_page();
+        // Release only at all_vram_host_release_min_slots() (10,240 experts + 1,024 reserve + >= 1 KV page), the same
+        // boundary config.cpp uses for the SC6 auto-off, so kv_vram_cap_pages() >= 1 whenever the host arena is gone.
+        const uint32_t reserve = all_vram_prefill_reserve_slots();
+        if (w_->expert_cache_slots >= all_vram_host_release_min_slots(slots_pp) && w_->sc6_outlier_count == 0u) {
+            const uint32_t surplus_slots = w_->expert_cache_slots - S::kTotalExperts;
+            const uint32_t kv_surplus_pages = (surplus_slots - reserve) / slots_pp;
+            EXTENSA_ASSERT(kv_surplus_pages >= kMinAllVramKvPages);
+            vram_kv_page_cap_ = std::min<uint32_t>(vram_kv_page_cap_, kv_surplus_pages);
+            if (kv_surplus_pages >= kMinAllVramKvPages && vram_kv_page_cap_ >= kMinAllVramKvPages) {
+                w_->pinned_experts.release();
+            }
         }
     }
 
@@ -831,12 +1313,15 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     }
 #endif  // ENABLE_EXPERIMENTAL_VK_IGPU
 
-    // 6. Initialize direct-mapped in-RAM PLE row cache (64 MiB default on >= 24 GiB RAM, else 8 MiB; 1..256 MiB power-of-2)
+    // 6. Initialize direct-mapped in-RAM PLE row cache (256 MiB on >= 48 GiB RAM with RAM experts unless --direct-ple,
+    //    64 MiB on >= 24 GiB, else 8 MiB; 1..256 MiB power-of-2)
     uint32_t req_ple_mb = ple_cache_mb;
     if (req_ple_mb == 0u) {
         uint64_t mem_tot = 0, mem_avail = 0, swap_free = 0;
         compat::query_host_mem_bytes(mem_tot, mem_avail, swap_free);
-        req_ple_mb = default_ple_cache_mb_for_host_ram(mem_tot);
+        req_ple_mb = (!direct_ple_explicit && high_ram_ple_host(w_->expert_store.mode == ExpertStoreMode::Mmap))
+                         ? PleCacheLayout::kMaxMb
+                         : default_ple_cache_mb_for_host_ram(mem_tot);
         if (const char* env_ple = std::getenv("EXTENSA_PLE_CACHE_MB"); env_ple && env_ple[0] != '\0') {
             char* end = nullptr;
             const unsigned long v = std::strtoul(env_ple, &end, 10);
@@ -846,6 +1331,20 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
         }
     }
     ple_cache_layout_ = compute_ple_cache_layout(req_ple_mb);
+#ifndef _WIN32
+    // 6b. RAM-resident PLE on high-RAM hosts (buffered PLE only; never --direct-ple / dump-logits / mmap experts).
+    //     Runs after the optional 16.88 GiB host expert arena release above, so the page-cache warmer never contends
+    //     with weight load. Fetches stay on io_uring until the warmer (or the mincore probe) marks the table resident.
+    if (!direct_ple_explicit && !w_->ple.direct_io_requested && !w_->ple.paths.empty() &&
+        high_ram_ple_host(w_->expert_store.mode == ExpertStoreMode::Mmap)) {
+        std::string map_err;
+        if (w_->ple.open_ram_mappings(w_->ple.paths, map_err)) {
+            w_->ple.start_ram_warm();
+        } else {
+            std::fprintf(stderr, "[extensa] PLE: RAM mapping unavailable (%s); using io_uring reads\n", map_err.c_str());
+        }
+    }
+#endif
     ple_cache_tags_.assign(ple_cache_layout_.entries, UINT64_MAX);
     ple_cache_data_.resize(static_cast<size_t>(ple_cache_layout_.entries) * S::kPleRowDim);
 #ifndef _WIN32
@@ -1333,6 +1832,28 @@ bool Qwen4Engine::write_live_kv_page(uint32_t page_idx, const uint8_t* src, std:
     return true;
 }
 
+uint32_t Qwen4Engine::estimate_active_slots_after_kv(uint32_t needed_tokens) const {
+    using S = Qwen4A3BShape;
+    using KV = kernels::QsaKvView;
+    const uint32_t needed_pages = std::max<uint32_t>(1u, (needed_tokens + KV::kPageTokens - 1u) / KV::kPageTokens);
+    uint32_t active = active_expert_slots_;
+    if (needed_pages <= allocated_kv_pages_ || w_ == nullptr || w_->expert_cache_vram.base() == nullptr) return active;
+    const uint32_t slots_per_page = kv_slots_per_page();
+    // Same floor as ensure_kv_pages: hostless all-VRAM never carves into the resident experts + prefill reserve.
+    const uint32_t expert_floor =
+        (w_->pinned_experts.host_base() == nullptr && w_->expert_cache_slots >= S::kTotalExperts)
+            ? std::min<uint32_t>(w_->expert_cache_slots, S::kTotalExperts + all_vram_prefill_reserve_slots())
+            : 0u;
+    uint32_t vram_pages = vram_kv_pages_;
+    for (uint32_t p = allocated_kv_pages_; p < needed_pages; ++p) {
+        if (vram_pages < vram_kv_page_cap_ && active >= std::max<uint32_t>(16u, expert_floor) + slots_per_page) {
+            active -= slots_per_page;
+            ++vram_pages;
+        }
+    }
+    return active;
+}
+
 bool Qwen4Engine::ensure_kv_pages(uint32_t needed_tokens, std::string& err, bool allow_spill_unwritten) {
     using S = Qwen4A3BShape;
     using KV = kernels::QsaKvView;
@@ -1342,6 +1863,26 @@ bool Qwen4Engine::ensure_kv_pages(uint32_t needed_tokens, std::string& err, bool
         err = "KV page request exceeds max_ctx";
         return false;
     }
+
+    // Captured decode/verify graphs bake in d_idx_scores_ and the all-experts-resident (zero-miss) assumption.
+    // On every exit path, if growth moved d_idx_scores_ or carved resident experts below kTotalExperts, drain the
+    // stream and drop the cached graphs so the next round recaptures against the new layout.
+    struct KvGraphResidencyGuard {
+        Qwen4Engine* self;
+        uint32_t slots_before;
+        const float* idx_scores_before;
+        ~KvGraphResidencyGuard() {
+            const bool lost_residency = slots_before >= Qwen4A3BShape::kTotalExperts &&
+                                        self->active_expert_slots_ < Qwen4A3BShape::kTotalExperts;
+            if (!lost_residency && self->d_idx_scores_ == idx_scores_before) return;
+            std::string sync_err;
+            if (!cuda_stream_sync(self->stream_, sync_err)) {
+                std::fprintf(stderr, "[extensa] warning: stream sync before graph invalidation failed: %s\n",
+                             sync_err.c_str());
+            }
+            self->decode_graphs_.invalidate_graphs();
+        }
+    } kv_graph_guard{this, active_expert_slots_, d_idx_scores_};
 
     // Drain any in-flight overlapped state commit & LRFU promotions before mutating KV pages or tail expert slots!
     if (!sync_commit_stream(err)) return false;
@@ -1368,6 +1909,14 @@ bool Qwen4Engine::ensure_kv_pages(uint32_t needed_tokens, std::string& err, bool
     const uint32_t idx_pages_per_chunk = kv_idx_pages_per_chunk();
     const uint32_t idx_slots_per_chunk = kv_idx_slots_per_chunk();
 
+    // Host arena released (24 GB+ all-VRAM): never carve KV / idx_scores / idx pages out of the 10,240 resident
+    // experts OR the prefill scratch reserve above them (otherwise prefill silently degrades to 16-token chunks).
+    const uint32_t expert_floor =
+        (w_ != nullptr && w_->pinned_experts.host_base() == nullptr &&
+         w_->expert_cache_slots >= S::kTotalExperts)
+            ? std::min<uint32_t>(w_->expert_cache_slots, S::kTotalExperts + all_vram_prefill_reserve_slots())
+            : 0u;
+
     // Phase 13A: Lazy d_idx_scores_ growth ONLY when live context crosses static 128K cap (0 small-job VRAM tax!).
     const uint64_t needed_score_blocks =
         static_cast<uint64_t>(needed_pages) * (KV::kPageTokens / S::kIdxCompressRatio) + 1024u;
@@ -1377,10 +1926,10 @@ bool Qwen4Engine::ensure_kv_pages(uint32_t needed_tokens, std::string& err, bool
             static_cast<uint64_t>(max_kv_pages_) * (KV::kPageTokens / S::kIdxCompressRatio) + 1024u;
         const uint64_t need_bytes =
             align_up(static_cast<uint64_t>(kMaxLogitsRows) * full_blocks * sizeof(float), 256);
-        const uint64_t slot_bytes = w_->expert_layout.slot_bytes;
+        const uint64_t slot_bytes = (w_ != nullptr) ? w_->expert_layout.slot_bytes : S::kExpertSlotBytes;
         const uint32_t need_slots =
             static_cast<uint32_t>((need_bytes + slot_bytes - 1ull) / slot_bytes);
-        const uint32_t min_keep = (w_->expert_cache_slots >= 2600u) ? 2400u : 64u;
+        const uint32_t min_keep = std::max<uint32_t>((w_->expert_cache_slots >= 2600u) ? 2400u : 64u, expert_floor);
         if (cache_base != nullptr && active_expert_slots_ >= min_keep + need_slots) {
             const uint32_t new_active = active_expert_slots_ - need_slots;
             for (uint32_t s = new_active; s < active_expert_slots_; ++s) {
@@ -1418,7 +1967,7 @@ bool Qwen4Engine::ensure_kv_pages(uint32_t needed_tokens, std::string& err, bool
             free_idx_vram_pool_.pop_back();
             return ptr;
         }
-        const uint32_t min_keep = (w_->expert_cache_slots >= 2600u) ? 2400u : 64u;
+        const uint32_t min_keep = std::max<uint32_t>((w_->expert_cache_slots >= 2600u) ? 2400u : 64u, expert_floor);
         if (cache_base == nullptr || active_expert_slots_ < min_keep + idx_slots_per_chunk) return nullptr;
         const uint32_t new_active = active_expert_slots_ - idx_slots_per_chunk;
         for (uint32_t s = new_active; s < active_expert_slots_; ++s) {
@@ -1472,7 +2021,7 @@ bool Qwen4Engine::ensure_kv_pages(uint32_t needed_tokens, std::string& err, bool
     while (allocated_kv_pages_ < needed_pages) {
         const uint32_t p = allocated_kv_pages_;
         if (cache_base != nullptr && vram_kv_pages_ < vram_kv_page_cap_ &&
-            active_expert_slots_ >= slots_per_page + 16u) {
+            active_expert_slots_ >= std::max<uint32_t>(16u, expert_floor) + slots_per_page) {
             const uint32_t new_active = active_expert_slots_ - slots_per_page;
             for (uint32_t s = new_active; s < active_expert_slots_; ++s) {
                 heap_remove(s);
@@ -1728,6 +2277,10 @@ bool Qwen4Engine::release_kv_pages(std::string& err, bool reclaim_host_pool) {
     if (!sync_commit_stream(err)) return false;
     if (!drain_round_promotions(/*blocking=*/true, err)) return false;
     if (!cuda_stream_sync(stream_, err)) return false;
+    // Captured decode/verify graphs bake in d_idx_scores_ and the expert-slot residency; both are about to be reset.
+    if (d_idx_scores_ != d_idx_scores_static_ || (w_ != nullptr && active_expert_slots_ != w_->expert_cache_slots)) {
+        decode_graphs_.invalidate_graphs();
+    }
     for (uint32_t i = 0; i < allocated_kv_pages_; ++i) {
         if (kv_pages_[i].host_ptr) {
             if (reclaim_host_pool) {
@@ -1977,7 +2530,9 @@ bool Qwen4Engine::reset(std::string& err) {
         std::vector<std::vector<std::pair<int32_t, int32_t>>>().swap(sam_overflow_);
     }
     if (!release_kv_pages(err, /*reclaim_host_pool=*/true)) return false;
-    if (!cuda_memset_zero_async(d_state_base_, state_zero_bytes_, stream_, err)) return false;
+    if (d_state_base_ != nullptr && state_zero_bytes_ > 0u) {
+        if (!cuda_memset_zero_async(d_state_base_, state_zero_bytes_, stream_, err)) return false;
+    }
     if (drafter_) {
         if (!drafter_->reset(stream_, err)) return false;
     }

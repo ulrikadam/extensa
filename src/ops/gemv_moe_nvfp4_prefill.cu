@@ -5,6 +5,7 @@
 //   decode batches and fallbacks to moe_internal::launch_grouped_* in gemv_moe_nvfp4_decode.cu.
 
 #include "gemv_moe_nvfp4_internal.cuh"
+#include "extensa/ops/gemm.hpp"
 
 namespace extensa::ops {
 using namespace detail;
@@ -195,6 +196,7 @@ nvfp4_grouped_down_accum_f16_tc_n32_kernel(const uint8_t* const* __restrict__ un
                                            const float* __restrict__ pair_w,
                                            const uint16_t* __restrict__ inter_f16,
                                            float* __restrict__ out,
+                                           float* __restrict__ acc,
                                            uint32_t hidden_size,
                                            uint32_t inter_size,
                                            uint64_t down_data_off,
@@ -319,12 +321,12 @@ nvfp4_grouped_down_accum_f16_tc_n32_kernel(const uint8_t* const* __restrict__ un
         for (uint32_t s = 0u; s < 4u; ++s) {
             const uint32_t col0 = s * 8u + 2u * c, col1 = col0 + 1u;
             if (r0_ok) {
-                if (col0 < tc) atomicAdd(&out[static_cast<size_t>(s_tok[col0]) * hidden_size + r0], d[s][0] * s_w[col0]);
-                if (col1 < tc) atomicAdd(&out[static_cast<size_t>(s_tok[col1]) * hidden_size + r0], d[s][1] * s_w[col1]);
+                if (col0 < tc) detail::moe_out_add(out, acc, static_cast<size_t>(s_tok[col0]) * hidden_size + r0, d[s][0] * s_w[col0]);
+                if (col1 < tc) detail::moe_out_add(out, acc, static_cast<size_t>(s_tok[col1]) * hidden_size + r0, d[s][1] * s_w[col1]);
             }
             if (r1_ok) {
-                if (col0 < tc) atomicAdd(&out[static_cast<size_t>(s_tok[col0]) * hidden_size + r1], d[s][2] * s_w[col0]);
-                if (col1 < tc) atomicAdd(&out[static_cast<size_t>(s_tok[col1]) * hidden_size + r1], d[s][3] * s_w[col1]);
+                if (col0 < tc) detail::moe_out_add(out, acc, static_cast<size_t>(s_tok[col0]) * hidden_size + r1, d[s][2] * s_w[col0]);
+                if (col1 < tc) detail::moe_out_add(out, acc, static_cast<size_t>(s_tok[col1]) * hidden_size + r1, d[s][3] * s_w[col1]);
             }
         }
         if (t0 + n_step < cnt) __syncthreads();
@@ -340,7 +342,7 @@ __device__ __forceinline__ void mma_m16n8k64_nvfp4_tidb(
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1,
     uint32_t sA, uint32_t sB) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     if constexpr (TidB == 0) {
         asm volatile(
             "mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::4X.f32.e2m1.e2m1.f32.ue4m3 "
@@ -393,7 +395,7 @@ __device__ __forceinline__ void mma_m16n8k64_nvfp4_zero_c_tidb(
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1,
     uint32_t sA, uint32_t sB) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     const float z = 0.0f;
     if constexpr (TidB == 0) {
         asm volatile(
@@ -481,16 +483,6 @@ __device__ __forceinline__ void cp_async_wait() {
 #endif
 }
 
-__device__ __forceinline__ void atomic_add_f32x2(float* dst, float v0, float v1) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    asm volatile("red.relaxed.gpu.global.add.v2.f32 [%0], {%1, %2};"
-                 :: "l"(dst), "f"(v0), "f"(v1) : "memory");
-#else
-    atomicAdd(dst, v0);
-    atomicAdd(dst + 1, v1);
-#endif
-}
-
 // Quantize one group of 16 floats already in registers (v0..v3) -> 8 packed NVFP4 bytes + 1 ue4m3 scale.
 [[maybe_unused]] __device__ __forceinline__ void quantize_f32x16_regs_to_nvfp4_hw(
     const float4 v0, const float4 v1, const float4 v2, const float4 v3,
@@ -498,7 +490,7 @@ __device__ __forceinline__ void atomic_add_f32x2(float* dst, float v0, float v1)
     float inv_row_scale,
     uint32_t* dst_u32_2,
     uint8_t& dst_scale) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && EXTENSA_HAVE_CUDA_FP4
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && EXTENSA_HAVE_CUDA_FP4
     const float gamax = amax * inv_row_scale;
     if (gamax == 0.0f) {
         dst_u32_2[0] = 0u;
@@ -538,7 +530,7 @@ __device__ __forceinline__ void atomic_add_f32x2(float* dst, float v0, float v1)
                                                                  float inv_row_scale,
                                                                  uint32_t* dst_u32_2,
                                                                  uint8_t& dst_scale) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && EXTENSA_HAVE_CUDA_FP4
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && EXTENSA_HAVE_CUDA_FP4
     const float4 v0 = reinterpret_cast<const float4*>(src16)[0];
     const float4 v1 = reinterpret_cast<const float4*>(src16)[1];
     const float4 v2 = reinterpret_cast<const float4*>(src16)[2];
@@ -997,7 +989,7 @@ nvfp4_grouped_gate_up_fp4_tc_n64_kernel(const uint8_t* const* __restrict__ uniqu
         }
         __syncthreads();
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && EXTENSA_HAVE_CUDA_FP4
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && EXTENSA_HAVE_CUDA_FP4
 #pragma unroll
         for (uint32_t s = 0u; s < 4u; ++s) {
             const uint32_t col0 = base_n + s * 8u + 2u * c;
@@ -1114,6 +1106,7 @@ nvfp4_grouped_down_accum_fp4_tc_n64_kernel(const uint8_t* const* __restrict__ un
                                            const uint8_t* __restrict__ inter_fp4_scales,
                                            const uint16_t* __restrict__ inter_f16_blk_scales,
                                            float* __restrict__ out,
+                                           float* __restrict__ acc,
                                            uint32_t hidden_size,
                                            uint32_t inter_size,
                                            uint64_t down_data_off,
@@ -1384,7 +1377,7 @@ nvfp4_grouped_down_accum_fp4_tc_n64_kernel(const uint8_t* const* __restrict__ un
                 for (uint32_t lt = t_lane; lt < h_tc; lt += 4u) {
                     const uint32_t tok = s_tok[half * 32u + lt];
                     const float2 v = *reinterpret_cast<const float2*>(&smem.out_tile[lt][r2_off]);
-                    atomic_add_f32x2(&out[static_cast<size_t>(tok) * hidden_size + row_out], v.x, v.y);
+                    detail::moe_out_add2(out, acc, static_cast<size_t>(tok) * hidden_size + row_out, v.x, v.y);
                 }
             }
             if ((half == 0u && tc > 32u) || (t0 + n_step < cnt)) {
@@ -1702,7 +1695,7 @@ nvfp4_grouped_gate_up_fp4_tc_n128_kernel(const uint8_t* const* __restrict__ uniq
         }
         __syncthreads();
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && EXTENSA_HAVE_CUDA_FP4
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && EXTENSA_HAVE_CUDA_FP4
 #pragma unroll
         for (uint32_t s = 0u; s < 8u; ++s) {
             const uint32_t col0 = base_n + s * 8u + 2u * c;
@@ -1814,6 +1807,7 @@ nvfp4_grouped_down_accum_fp4_tc_n128_kernel(const uint8_t* const* __restrict__ u
                                             const uint8_t* __restrict__ inter_fp4_scales,
                                             const uint16_t* __restrict__ inter_f16_blk_scales,
                                             float* __restrict__ out,
+                                            float* __restrict__ acc,
                                             uint32_t hidden_size,
                                             uint32_t inter_size,
                                             uint64_t down_data_off,
@@ -2037,7 +2031,7 @@ nvfp4_grouped_down_accum_fp4_tc_n128_kernel(const uint8_t* const* __restrict__ u
                 for (uint32_t lt = (tid >> 5); lt < h_tc; lt += 8u) {
                     const uint32_t tok = s_tok[h_off + lt];
                     const float2 v = *reinterpret_cast<const float2*>(&smem.out_tile[lt][r2_off]);
-                    atomic_add_f32x2(&out[static_cast<size_t>(tok) * hidden_size + row_out], v.x, v.y);
+                    detail::moe_out_add2(out, acc, static_cast<size_t>(tok) * hidden_size + row_out, v.x, v.y);
                 }
             }
             if ((h_off + 64u < tc) || (t0 + n_step < cnt)) {
@@ -2354,7 +2348,130 @@ nvfp4_grouped_down_accum_fp4_tc_n32_kernel(const uint8_t* const* __restrict__ un
     }
 }
 
+// One histogram row per CTA. No global atomics, even for a single hot expert.
+__global__ void moe_route_hist_kernel(const int32_t* ids, uint32_t pairs, uint32_t* hist) {
+    __shared__ uint32_t bins[256];
+    const uint32_t t = threadIdx.x, p = blockIdx.x * 256u + t;
+    bins[t] = 0;
+    __syncthreads();
+    if (p < pairs) atomicAdd(bins + ids[p], 1u);
+    __syncthreads();
+    hist[p] = bins[t];
+}
+
+__global__ void moe_route_prefix_kernel(uint32_t* hist, uint32_t blocks, uint32_t* offsets,
+                                        uint32_t* counts, const int32_t* map, const uint8_t* cache,
+                                        uint64_t stride, const uint8_t** slots, float* hits, bool first) {
+    __shared__ uint32_t warp_totals[8];
+    const uint32_t e = threadIdx.x, lane = e & 31u, warp = e >> 5;
+    uint32_t sum = 0;
+    for (uint32_t b = 0; b < blocks; ++b) {
+        uint32_t& bin = hist[b * 256u + e];
+        const uint32_t n = bin;
+        bin = sum;
+        sum += n;
+    }
+    counts[e] = sum;
+    if (hits) hits[e] = (first ? 0.0f : hits[e]) + static_cast<float>(sum);
+    if (slots) slots[e] = cache + static_cast<uint64_t>(map[e]) * stride;
+    uint32_t scan = sum;
+#pragma unroll
+    for (uint32_t d = 1; d < 32; d <<= 1) {
+        const uint32_t prev = __shfl_up_sync(0xffffffffu, scan, d);
+        if (lane >= d) scan += prev;
+    }
+    if (lane == 31) warp_totals[warp] = scan;
+    __syncthreads();
+    for (uint32_t w = 0; w < warp; ++w) scan += warp_totals[w];
+    offsets[e] = scan - sum;
+}
+
+__global__ void moe_route_scatter_kernel(const int32_t* ids, const float* weights, uint32_t pairs,
+                                         uint32_t top_k, uint32_t base, const uint32_t* offsets,
+                                         const uint32_t* hist, uint32_t* tokens, float* sorted_weights) {
+    __shared__ uint32_t bins[8][256];
+    const uint32_t t = threadIdx.x, warp = t >> 5, lane = t & 31u;
+    const uint32_t p = blockIdx.x * 256u + t;
+    const uint32_t e = p < pairs ? ids[p] : 0u;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) bins[w][t] = 0;
+    __syncthreads();
+#if __CUDA_ARCH__ >= 700
+    const uint32_t peers = __match_any_sync(0xffffffffu, e);
+#else
+    uint32_t peers = 0xffffffffu;
+#pragma unroll
+    for (unsigned bit = 1; bit < 256; bit <<= 1) {
+        const uint32_t mask = __ballot_sync(0xffffffffu, (e & bit) != 0);
+        peers &= (e & bit) ? mask : ~mask;
+    }
+#endif
+    uint32_t rank = __popc(peers & ((1u << lane) - 1u));
+    if (rank == 0) bins[warp][e] = __popc(peers);
+    __syncthreads();
+    // Padding lanes follow all valid pairs, so cannot contribute to their rank.
+    if (p >= pairs) return;
+    for (uint32_t w = 0; w < warp; ++w) rank += bins[w][e];
+    const uint32_t pos = offsets[e] + hist[blockIdx.x * 256u + e] + rank;
+    tokens[pos] = (base + p) / top_k;
+    sorted_weights[pos] = weights[p];
+}
+
+// out += fixed-point accumulator (0 + x == x). hi * 2^21 + lo is the exact integer sum of v * 2^26 (below 2^45, so
+// exact in double); the sum is rounded to FP32 once.
+__global__ void moe_fixed_acc_add_f32_kernel(const float4* __restrict__ acc, float2* __restrict__ out, size_t n2) {
+    for (size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x; i < n2;
+         i += static_cast<size_t>(gridDim.x) * blockDim.x) {
+        const float4 a = acc[i];
+        const float2 o = out[i];
+        const double s0 = (static_cast<double>(a.x) * 0x1p21 + static_cast<double>(a.y)) * 0x1p-26;
+        const double s1 = (static_cast<double>(a.z) * 0x1p21 + static_cast<double>(a.w)) * 0x1p-26;
+        out[i] = make_float2(o.x + static_cast<float>(s0), o.y + static_cast<float>(s1));
+    }
+}
+
 }  // namespace
+
+bool moe_fixed_acc_add_f32(const float* acc_dev, float* out_dev, size_t n, void* stream, std::string& err) {
+    if (n == 0u) return true;
+    if ((n & 1u) != 0u) {
+        err = "moe_fixed_acc_add_f32 requires an even element count";
+        return false;
+    }
+    const size_t n2 = n >> 1;
+    const uint32_t blocks = static_cast<uint32_t>(std::min<size_t>((n2 + 255u) / 256u, 4096u));
+    moe_fixed_acc_add_f32_kernel<<<blocks, 256u, 0, static_cast<cudaStream_t>(stream)>>>(
+        reinterpret_cast<const float4*>(acc_dev), reinterpret_cast<float2*>(out_dev), n2);
+    const cudaError_t ce = cudaGetLastError();
+    if (ce == cudaSuccess) return true;
+    err = std::string("moe_fixed_acc_add_f32: ") + cudaGetErrorString(ce);
+    return false;
+}
+
+bool moe_build_all_vram_prefill_routing(const int32_t* ids, const float* weights,
+                                        uint32_t pairs, uint32_t top_k,
+                                        uint32_t* offsets, uint32_t* counts,
+                                        uint32_t* tokens, float* sorted_weights,
+                                        uint32_t* scratch, void* stream, std::string& err,
+                                        uint32_t pair_base, const int32_t* layer_map,
+                                        const uint8_t* cache, uint64_t slot_bytes,
+                                        const uint8_t** slots, float* layer_hits) {
+    if (!top_k || (slots && (!layer_map || !cache || !slot_bytes))) {
+        err = "invalid all-VRAM MoE routing arguments";
+        return false;
+    }
+    auto cs = static_cast<cudaStream_t>(stream);
+    const uint32_t blocks = (pairs + 255u) >> 8;
+    if (blocks) moe_route_hist_kernel<<<blocks, 256, 0, cs>>>(ids, pairs, scratch);
+    moe_route_prefix_kernel<<<1, 256, 0, cs>>>(scratch, blocks, offsets, counts, layer_map, cache,
+                                               slot_bytes, slots, layer_hits, pair_base == 0);
+    if (blocks) moe_route_scatter_kernel<<<blocks, 256, 0, cs>>>(
+        ids, weights, pairs, top_k, pair_base, offsets, scratch, tokens, sorted_weights);
+    const cudaError_t ce = cudaGetLastError();
+    if (ce == cudaSuccess) return true;
+    err = std::string("all-VRAM MoE routing: ") + cudaGetErrorString(ce);
+    return false;
+}
 
 uint32_t prefill_fp4_tc_min_cnt() {
     return 8u;
@@ -2367,7 +2484,7 @@ bool prefill_fp4_tc_enabled() {
     if (const char* env_v = std::getenv("EXTENSA_PREFILL_FP4_TC"); env_v && env_v[0] != '\0') {
         if (std::atoi(env_v) == 0) return false;
     }
-    return detail::current_device_cc() >= 100;
+    return detail::current_device_cc() >= 120;
 #endif
 }
 
@@ -2403,7 +2520,8 @@ bool nvfp4_experts_batch_grouped(const uint8_t* const* unique_slots_dev,
                                  uint8_t* inter_fp4_scratch_dev,
                                  uint32_t wave_total_pairs,
                                  bool wave_has_small_cnt,
-                                 bool force_fp4_tc) {
+                                 bool force_fp4_tc,
+                                 float* fixed_acc_dev) {
     auto cs = static_cast<cudaStream_t>(stream);
     cudaError_t e = cudaSuccess;
     const bool has_softcap = (gate_softcap > 0.0f || up_softcap > 0.0f);
@@ -2536,7 +2654,7 @@ bool nvfp4_experts_batch_grouped(const uint8_t* const* unique_slots_dev,
 
                         nvfp4_grouped_down_accum_fp4_tc_n128_kernel<Sc6><<<grid_d128, 256u, 0, cs>>>(
                             unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev, pair_w_dev,
-                            inter_fp4_data, inter_fp4_sc, inter_f16, out_dev, hidden_size, inter_size,
+                            inter_fp4_data, inter_fp4_sc, inter_f16, out_dev, fixed_acc_dev, hidden_size, inter_size,
                             down_data_off, down_scale_off, meta_off);
                         e = cudaGetLastError();
                         if (e != cudaSuccess) {
@@ -2546,7 +2664,7 @@ bool nvfp4_experts_batch_grouped(const uint8_t* const* unique_slots_dev,
                         if (wave_has_small_cnt) {
                             nvfp4_grouped_down_accum_f16_tc_n32_kernel<8u, Sc6><<<grid_d, 128u, 0, cs>>>(
                                 unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev, pair_w_dev,
-                                inter_f16, out_dev, hidden_size, inter_size,
+                                inter_f16, out_dev, fixed_acc_dev, hidden_size, inter_size,
                                 down_data_off, down_scale_off, meta_off);
                             e = cudaGetLastError();
                             if (e != cudaSuccess) {
@@ -2609,7 +2727,7 @@ bool nvfp4_experts_batch_grouped(const uint8_t* const* unique_slots_dev,
 
                     nvfp4_grouped_down_accum_fp4_tc_n64_kernel<Sc6><<<grid_d64, 256u, 0, cs>>>(
                         unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev, pair_w_dev,
-                        inter_fp4_data, inter_fp4_sc, inter_f16, out_dev, hidden_size, inter_size,
+                        inter_fp4_data, inter_fp4_sc, inter_f16, out_dev, fixed_acc_dev, hidden_size, inter_size,
                         down_data_off, down_scale_off, meta_off);
                     e = cudaGetLastError();
                     if (e != cudaSuccess) {
@@ -2619,7 +2737,7 @@ bool nvfp4_experts_batch_grouped(const uint8_t* const* unique_slots_dev,
                     if (wave_has_small_cnt) {
                         nvfp4_grouped_down_accum_f16_tc_n32_kernel<8u, Sc6><<<grid_d, 128u, 0, cs>>>(
                             unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev, pair_w_dev,
-                            inter_f16, out_dev, hidden_size, inter_size,
+                            inter_f16, out_dev, fixed_acc_dev, hidden_size, inter_size,
                             down_data_off, down_scale_off, meta_off);
                         e = cudaGetLastError();
                         if (e != cudaSuccess) {
@@ -2658,7 +2776,7 @@ bool nvfp4_experts_batch_grouped(const uint8_t* const* unique_slots_dev,
                     }
                     nvfp4_grouped_down_accum_f16_tc_n32_kernel<0u, Sc6><<<grid_d_z, 128u, 0, cs>>>(
                         unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev, pair_w_dev,
-                        inter_f16, out_dev, hidden_size, inter_size,
+                        inter_f16, out_dev, fixed_acc_dev, hidden_size, inter_size,
                         down_data_off, down_scale_off, meta_off);
                     e = cudaGetLastError();
                     if (e != cudaSuccess) {

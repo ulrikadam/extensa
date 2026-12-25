@@ -13,16 +13,53 @@
 #endif
 #include "test_fp16_scalar.hpp"
 #ifdef EXTENSA_MODEL_QWEN4_MOE
+#include "extensa/models/qwen4_moe/lora.hpp"
 #include "test_w1_cpu.hpp"
 #include "test_w2_sc6.hpp"
 #include "test_w2_spec.hpp"
 #include "test_w2_lmhead.hpp"
 #include "test_w2_prefill.hpp"
+#include "test_w5c_unified_spec.hpp"
 #endif
 
 #include <cstring>
 
 #ifdef EXTENSA_MODEL_QWEN4_MOE
+static void test_lora_partial_cpu() {
+    namespace fs = std::filesystem;
+    using namespace extensa::models::qwen4_moe;
+    const auto dir = fs::temp_directory_path() / ("extensa_partial_" + std::to_string(extensa::compat::current_pid()));
+    fs::create_directories(dir);
+    std::ofstream(dir / "adapter_config.json") << R"({"peft_type":"LORA","r":1,"lora_alpha":1})";
+    const std::string header = R"({
+        "model.layers.0.mlp.experts.base_layer.lora_A.weight":{"dtype":"F32","shape":[2,1],"data_offsets":[0,8]},
+        "model.layers.0.mlp.experts.base_layer.lora_B.weight":{"dtype":"F32","shape":[1,2],"data_offsets":[8,16]},
+        "model.layers.0.mlp.shared_expert.up_proj.lora_A.weight":{"dtype":"F32","shape":[1,1],"data_offsets":[16,20]},
+        "model.layers.0.mlp.shared_expert.up_proj.lora_B.weight":{"dtype":"F32","shape":[1,1],"data_offsets":[20,24]}
+    })";
+    {
+        std::ofstream out(dir / "adapter_model.safetensors", std::ios::binary);
+        const uint64_t len = header.size();
+        const float values[] = {1, 1, 1, 1, 1, 1};
+        out.write(reinterpret_cast<const char*>(&len), sizeof(len));
+        out.write(header.data(), header.size());
+        out.write(reinterpret_cast<const char*>(values), sizeof(values));
+    }
+    LoraAdapter adapter;
+    std::string err;
+    EXTENSA_ASSERT(!adapter.load(dir.string(), 1, err) && err.find("rank mismatch") != std::string::npos);
+    err.clear();
+    EXTENSA_ASSERT_MSG(adapter.load(dir.string(), 1, err, true), err.c_str());
+    EXTENSA_ASSERT(adapter.pair_count() == 1 && !adapter.verify_all_applied(err));
+    err.clear();
+    uint16_t weight = 0;
+    EXTENSA_ASSERT(adapter.maybe_merge_cpu(&weight, "model.layers.0.mlp.shared_expert.up_proj.weight", 1, 1, err));
+    EXTENSA_ASSERT(weight == 0x3f80 && adapter.verify_all_applied(err));
+    adapter.close();
+    fs::remove_all(dir);
+    std::printf("[PASS] strict and partial routed-expert LoRA loading and shared-expert CPU merge\n");
+}
+
 static void test_decode_abort_and_restore() {
     using namespace extensa::models::qwen4_moe;
     using namespace extensa::server;
@@ -161,33 +198,32 @@ static void test_warm_cache_paths() {
 
 static void test_reasoning_effort_table() {
     using namespace extensa::tokenizer;
-    struct Case { const char* raw; const char* canon; const char* qwen; const char* inkling; };
+    struct Case { const char* raw; const char* canon; const char* qwen; };
     static constexpr Case kCases[] = {
-        {"off", "off", "off", "0"},          {"None", "off", "off", "0"},        {"disabled", "off", "off", "0"},
-        {"minimal", "minimal", "low", "0.1"}, {"low", "low", "low", "0.2"},       {" Medium ", "medium", "high", "0.7"},
-        {"high", "high", "high", "0.9"},     {"xhigh", "xhigh", "xhigh", "0.99"}, {"MAX", "xhigh", "xhigh", "0.99"},
-        {"0", "off", "off", "0"},            {"0.0", "off", "off", "0"},          {"0.1", "0.1", "low", "0.1"},
-        {"0.5", "0.5", "high", "0.5"},       {"0.50", "0.5", "high", "0.5"},      {".7", "0.7", "high", "0.7"},
-        {"0.95", "0.95", "xhigh", "0.95"},   {"1", "1", "xhigh", "0.99"},         {"1.0", "1", "xhigh", "0.99"},
-        {"0.00001", "0.00001", "low", "0.00001"},
+        {"off", "off", "off"},          {"None", "off", "off"},        {"disabled", "off", "off"},
+        {"minimal", "minimal", "low"}, {"low", "low", "low"},          {" Medium ", "medium", "high"},
+        {"high", "high", "high"},       {"xhigh", "xhigh", "xhigh"},    {"MAX", "xhigh", "xhigh"},
+        {"0", "off", "off"},            {"0.0", "off", "off"},          {"0.1", "0.1", "low"},
+        {"0.5", "0.5", "high"},         {"0.50", "0.5", "high"},        {".7", "0.7", "high"},
+        {"0.95", "0.95", "xhigh"},      {"1", "1", "xhigh"},            {"1.0", "1", "xhigh"},
+        {"0.00001", "0.00001", "low"},
     };
     for (const auto& c : kCases) {
         EXTENSA_ASSERT_MSG(normalize_reasoning_effort(c.raw) == c.canon, c.raw);
         EXTENSA_ASSERT_MSG(qwen4_template_effort(c.raw) == c.qwen, c.raw);
-        EXTENSA_ASSERT_MSG(inkling_template_effort(c.raw) == c.inkling, c.raw);
     }
     for (const char* bad : {"", " ", "bogus", "1.5", "-0.3", "-0", "+0.5", "1e-1", "inf", "nan", "0x1", "0..5", ".", "0.5/1"}) {
         EXTENSA_ASSERT_MSG(normalize_reasoning_effort(bad).empty(), bad);
         EXTENSA_ASSERT_MSG(qwen4_template_effort(bad) == "high", bad);    // ChatOptions default
-        EXTENSA_ASSERT_MSG(inkling_template_effort(bad) == "0.9", bad);
     }
-    std::printf("[PASS] reasoning effort table (canonical 6 levels + numerics; Qwen4 4-level fold; Inkling scale)\n");
+    std::printf("[PASS] reasoning effort table (canonical 6 levels + numerics; Qwen4 4-level fold)\n");
 }
 
 static void test_agent_setup() {
     namespace fs = std::filesystem;
     using namespace extensa::setup;
 
+    EXTENSA_ASSERT(SetupOptions{}.context_window == 16384u);
     const auto agents = list_agents();
     EXTENSA_ASSERT(agents.size() == 5u);
 
@@ -878,9 +914,11 @@ static void test_agent_setup() {
             EXTENSA_ASSERT(!run_agent_setup(od).ok);
             od.force = true;
             EXTENSA_ASSERT(!run_agent_setup(od).ok);
-            std::ifstream din(dup);
-            std::string dafter((std::istreambuf_iterator<char>(din)), std::istreambuf_iterator<char>());
-            EXTENSA_ASSERT(dafter == unmanaged);
+            {
+                std::ifstream din(dup);
+                std::string dafter((std::istreambuf_iterator<char>(din)), std::istreambuf_iterator<char>());
+                EXTENSA_ASSERT(dafter == unmanaged);
+            }
             // Using a different --provider succeeds cleanly.
             od.provider_id = "extensa2";
             od.force = false;
@@ -1448,7 +1486,8 @@ static void test_cli_flag_parsing(const char* argv0) {
         expect(gen + "--spec-relaxed '" + bad + "'", 2, "invalid --spec-relaxed", "unknown flag");
     }
     expect(gen + "--spec-relaxed --effort high", 1, nullptr, "invalid");
-    // --deterministic-promotions is generate-only; --rows-from is dump-logits-only.
+    // --deterministic-promotions is generate-only; --rows-from and --prefill-stride are dump-logits-only.
+    expect(gen + "--lora-allow-unapplied", 2, "requires --lora", nullptr);
     expect(gen + "--deterministic-promotions", 1, nullptr, "deterministic-promotions");
     expect(srv + "--deterministic-promotions", 2, "only valid for generate", nullptr);
 #else
@@ -1460,6 +1499,11 @@ static void test_cli_flag_parsing(const char* argv0) {
     expect(dump + "--rows-from x", 2, "invalid --rows-from", nullptr);
     expect(dump + "--rows-from", 2, "missing value for --rows-from", nullptr);
     expect(gen + "--rows-from 4", 2, "only valid for dump-logits", nullptr);
+    expect(dump + "--prefill-stride 1", 1, nullptr, "prefill-stride");
+    expect(dump + "--prefill-stride 0", 2, "invalid --prefill-stride", nullptr);
+    expect(dump + "--prefill-stride x", 2, "invalid --prefill-stride", nullptr);
+    expect(dump + "--prefill-stride", 2, "missing value for --prefill-stride", nullptr);
+    expect(gen + "--prefill-stride 64", 2, "only valid for dump-logits", nullptr);
     // --sse-keepalive-ms: serve-only, unsigned ms in [0, 3600000] (0 disables keepalives).
     for (const char* ok : {"0", "15000", "3600000"}) {
         expect(srv + "--sse-keepalive-ms " + ok, 1, nullptr, "sse-keepalive-ms");
@@ -1551,15 +1595,7 @@ static void test_cli_flag_parsing(const char* argv0) {
     // Unauthenticated non-loopback bind warns; an API key file suppresses the warning.
     expect(srv + "--host 0.0.0.0", 1, "WARNING: binding 0.0.0.0:8087 without authentication", nullptr);
     expect(srv + "--host 0.0.0.0 --api-key-file /nonexistent-key", 1, nullptr, "WARNING: binding");
-    // Optional encoded-prompt check against real tokenizers (CPU only): EXTENSA_TEST_INKLING_DIR / EXTENSA_TEST_QWEN4_DIR.
-    if (const char* ink = std::getenv("EXTENSA_TEST_INKLING_DIR"); ink && *ink) {
-        const std::string t = std::string("tokenize '") + ink + "' --prompt hi --effort ";
-        // o200k splits digits, so the level shows up as its last digit token; "hi" has no digits and 0.9 is the default.
-        for (const auto& [e, want] : {std::pair{"medium", "'7'"}, std::pair{"minimal", "'1'"}, std::pair{"0.5", "'5'"}}) {
-            expect(t + e, 0, want, "'9'");
-        }
-        std::printf("[PASS] inkling encoded effort (medium 0.7, minimal 0.1, 0.5)\n");
-    }
+    // Optional encoded-prompt check against the real tokenizer (CPU only): EXTENSA_TEST_QWEN4_DIR.
     if (const char* qw = std::getenv("EXTENSA_TEST_QWEN4_DIR"); qw && *qw) {
         const std::string t = std::string("tokenize '") + qw + "' --prompt hi --effort ";
         expect(t + "medium", 0, "' high'", "' medium'");
@@ -1567,7 +1603,7 @@ static void test_cli_flag_parsing(const char* argv0) {
         std::printf("[PASS] qwen4 encoded effort (medium -> high, minimal -> low)\n");
     }
     std::printf("[PASS] cli flag parsing (--effort table, tokenize dispatch, missing values, --spec-relaxed, "
-                "--deterministic-promotions, --rows-from, --sse-keepalive-ms, --version/--help, --host, auth warning)\n");
+                "--deterministic-promotions, --rows-from, --prefill-stride, --sse-keepalive-ms, --version/--help, --host, auth warning)\n");
 }
 #endif
 
@@ -1609,6 +1645,7 @@ int main(int argc, char** argv) {
     test_p1_iouring_timeout_and_pread_fallback();
     test_b0_a2_pcie_link_calibration();
 #ifdef EXTENSA_MODEL_QWEN4_MOE
+    test_lora_partial_cpu();
     test_decode_abort_and_restore();
     test_sleeping_weights();
     test_p1_ple_cache_layout();
@@ -1623,6 +1660,8 @@ int main(int argc, char** argv) {
     EXTENSA_ASSERT(extensa::tests::test_fp16_scalar_rounding());
 #ifdef EXTENSA_MODEL_QWEN4_MOE
     test_dflash2_bounds_cpu();
+    extensa::tests::test_w5a_adaptive_v();
+    extensa::tests::test_w5c_unified_spec_cpu();
 #endif
 
     if (cpu_only) {
@@ -1647,6 +1686,11 @@ int main(int argc, char** argv) {
     extensa::tests::run_w2_spec_tests();
     extensa::tests::run_w2_lmhead_tests_and_microbench();
     extensa::tests::run_w2_prefill_tests_and_microbench();
+    test_w5_router_top8_plan_parity();
+    test_w5_q6_fusion_parity();
+    test_w5_gdn_qsa_parity();
+    test_w5_spec_fold_parity();
+    test_w5_tail_ple_parity();
     test_stage6_sam_v16_and_vram_idx_pool();
 #ifdef ENABLE_EXPERIMENTAL_VK_IGPU
     test_top3_vk_igpu_nvfp4_parity();
@@ -1682,12 +1726,6 @@ int main(int argc, char** argv) {
     test_real_qwen4_lora_adapter();
     test_real_qwen4_metadata_and_tokenizer();
     test_real_expert_store_parity();
-#endif
-#ifdef EXTENSA_MODEL_INKLING2_MINI
-    test_inkling2_shape_and_schedule();
-    test_inkling2_kernels_parity();
-    test_inkling2_softcap_moe_gpu_cpu_parity();
-    test_real_inkling2_metadata_and_tokenizer();
 #endif
     std::printf("ALL EXTENSA UNIT TESTS PASSED!\n");
     return 0;

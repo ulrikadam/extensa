@@ -383,14 +383,13 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err, bool force_streaming_f
     };
 
     const HostMemInfo hmem = query_host_mem_info();
-    const uint64_t ram_cap =
-        (hmem.available_bytes > 0 && hmem.available_bytes < (4ull << 30))
-            ? RadixPrefixCache::kLowMemoryCap : kMaxCheckpointRamBytes;
+    const uint64_t ram_cap = checkpoint_ram_cap_for(hmem);
+    const uint64_t protect_cap = RadixPrefixCache::protect_cap_for(ram_cap);
     radix_cache_.evict_to_budget(kMaxCheckpoints, ram_cap, nullptr, make_ram_evict_cb(nullptr));
     // If this exact token sequence is already checkpointed in the Radix Tree, just bump its LRU!
     if (PrefixCheckpoint* existing = radix_cache_.find_exact(history_tokens_)) {
         if (prompt) disk_cache_.commit_prompt(history_tokens_);
-        radix_cache_.protect(role, existing);
+        radix_cache_.protect(role, existing, protect_cap);
         existing->last_used_seq = radix_cache_.next_lru();
         if (!skip_disk_save && disk_cache_.enabled() && !disk_cache_.is_lazy_write_mode() &&
             existing->tokens.size() >= disk_cache_.min_persist_tokens()) {
@@ -544,6 +543,9 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err, bool force_streaming_f
             }
         } else if (kv_pages_[p].nvme_slot >= 0) {
             if (!read_live_kv_page(p, pg->data(), err)) return false;
+        } else {
+            err = "KV page missing backing store during checkpoint save";
+            return false;
         }
         cp->kv_page_data[p] = std::move(pg);
     }
@@ -551,7 +553,7 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err, bool force_streaming_f
 
     PrefixCheckpoint* stored = radix_cache_.insert(std::move(cp));
     if (prompt && stored) disk_cache_.commit_prompt(stored->tokens);
-    radix_cache_.protect(role, stored);
+    radix_cache_.protect(role, stored, protect_cap);
     // Lazy write-back (default): keep in RAM only during active turns (0 SSD writes!).
     // Eager mode (EXTENSA_PREFIX_CACHE_WRITE_MODE=eager): persist immediately per turn for testing/rollback.
     if (!skip_disk_save && stored && disk_cache_.enabled() && !disk_cache_.is_lazy_write_mode() &&
@@ -698,6 +700,9 @@ bool Qwen4Engine::save_multimodal_checkpoint_entry(std::string& err, bool prompt
             }
         } else if (kv_pages_[p].nvme_slot >= 0) {
             if (!read_live_kv_page(p, pg->data(), err)) return false;
+        } else {
+            err = "KV page missing backing store during checkpoint save";
+            return false;
         }
         cp->kv_page_data[p] = std::move(pg);
     }
@@ -722,9 +727,8 @@ bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
 
     const auto t0 = std::chrono::steady_clock::now();
     const HostMemInfo hmem = query_host_mem_info();
-    const uint64_t ram_cap =
-        (hmem.available_bytes > 0 && hmem.available_bytes < (4ull << 30))
-            ? RadixPrefixCache::kLowMemoryCap : kMaxCheckpointRamBytes;
+    const uint64_t ram_cap = checkpoint_ram_cap_for(hmem);
+    const uint64_t protect_cap = RadixPrefixCache::protect_cap_for(ram_cap);
     const uint64_t cand_file_bytes = disk_cache_.find_longest_prefix_file_bytes(prompt, allow_exact);
     const bool use_streaming =
         (cand_file_bytes > ram_cap) ||
@@ -851,7 +855,7 @@ bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
         radix_cache_.evict_to_budget(kMaxCheckpoints, ram_cap, nullptr, on_ram_evict);
         if (radix_cache_.reserve(*disk_cp, 0, role, kMaxCheckpoints, ram_cap, on_ram_evict)) {
             disk_cp->last_used_seq = radix_cache_.next_lru();
-            radix_cache_.protect(role, radix_cache_.insert(std::move(disk_cp)));
+            radix_cache_.protect(role, radix_cache_.insert(std::move(disk_cp)), protect_cap);
         }
     }
     return true;
@@ -1903,6 +1907,13 @@ bool Qwen4Engine::submit_decode_ple(const uint64_t* rows, uint32_t tokens, uint8
     EXTENSA_ASSERT(tokens <= kMaxVerifyWindow);
     batch.misses = 0;
     batch.count = 0;
+    if (w_->ple.is_ram_resident()) {
+        // Page-cache resident table: copy straight from the mapping (0 io_uring syscalls; finish is a no-op).
+        const uint32_t n = tokens * S::kPleNumHeads;
+        w_->ple.fetch_rows_ram(rows, n, dst);
+        stats_.ple_ram_hits += n;
+        return true;
+    }
     for (uint32_t i = 0; i < tokens * S::kPleNumHeads; ++i) {
         const uint32_t idx = ple_cache_layout_.index(rows[i]);
         if (ple_cache_tags_[idx] == rows[i]) {
@@ -1941,6 +1952,7 @@ bool Qwen4Engine::submit_decode_ple(const uint64_t* rows, uint32_t tokens, uint8
 bool Qwen4Engine::finish_decode_ple(uint8_t* dst, std::string& err) {
     using S = Qwen4A3BShape;
     const auto& batch = *decode_ple_;
+    // RAM-resident rounds (and all-hit rounds) were completed in submit_decode_ple.
     if (!batch.count) return true;
     // Charge only the time on the host critical path, excluding overlapped work.
     const auto t0 = std::chrono::steady_clock::now();
@@ -1964,6 +1976,11 @@ bool Qwen4Engine::fetch_ple_batch_with_cache(const uint64_t* row_ids,
                                              std::string& err) {
     using S = Qwen4A3BShape;
     const uint32_t total = n_tok * S::kPleNumHeads;
+    if (w_->ple.is_ram_resident()) {
+        w_->ple.fetch_rows_ram(row_ids, total, dst_fp8);
+        stats_.ple_ram_hits += total;
+        return true;
+    }
     std::vector<uint64_t> miss_rows;
     std::vector<uint32_t> miss_pos;
     miss_rows.reserve(total);
@@ -2091,6 +2108,11 @@ bool Qwen4Engine::fetch_ple_with_cache(const uint64_t row_ids[Qwen4A3BShape::kPl
                                        uint8_t* dst_2048,
                                        std::string& err) {
     using S = Qwen4A3BShape;
+    if (w_->ple.is_ram_resident()) {
+        w_->ple.fetch_rows_ram(row_ids, S::kPleNumHeads, dst_2048);
+        stats_.ple_ram_hits += S::kPleNumHeads;
+        return true;
+    }
     uint64_t miss_rows[S::kPleNumHeads];
     uint32_t miss_heads[S::kPleNumHeads];
     uint32_t n_miss = 0;

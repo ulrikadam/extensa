@@ -4,9 +4,21 @@ import argparse
 import glob
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
+from pathlib import Path
+
+
+def git_revision():
+    try:
+        return subprocess.check_output(
+            ["git", "rev-parse", "--short=12", "HEAD"], stderr=subprocess.DEVNULL, text=True
+        ).strip()
+    except (OSError, subprocess.CalledProcessError):
+        return "unknown"
+
 
 CORE_CXX = [
     "src/core/json.cpp",
@@ -40,10 +52,15 @@ CORE_CU = [
 
 TEST_CXX = [
     "tests/test_main.cpp",
-    "tests/test_core_server.cpp",
-    "tests/test_qwen4_kernels.cpp",
-    "tests/test_qwen4_phases.cpp",
-    "tests/test_inkling2.cpp",
+    "tests/test_core_server_cache.cpp",
+    "tests/test_core_server_protocol.cpp",
+    "tests/test_core_server_serve.cpp",
+    "tests/test_qwen4_kernels_phase.cpp",
+    "tests/test_qwen4_kernels_graph.cpp",
+    "tests/test_qwen4_phases_vision_lora.cpp",
+    "tests/test_qwen4_phases_decode.cpp",
+    "tests/test_qwen4_phases_prefill.cpp",
+    "tests/test_qwen4_phases_track.cpp",
 ]
 
 TEST_CU_BY_MODEL = {
@@ -75,22 +92,12 @@ MODEL_SOURCES = {
             "src/models/qwen4_moe/ops_qsa_indexer.cu",
             "src/models/qwen4_moe/ops_qsa_decode.cu",
             "src/models/qwen4_moe/ops_qsa_prefill.cu",
+            "src/models/qwen4_moe/ops_spec_fold.cu",
             "src/models/qwen4_moe/lora_ops.cu",
             "src/models/qwen4_moe/vision_ops.cu",
             "src/models/qwen4_moe/dflash2_ops.cu",
         ],
         "define": "EXTENSA_MODEL_QWEN4_MOE=1",
-    },
-    "inkling2_mini": {
-        "cxx": [
-            "src/models/inkling2_mini/config.cpp",
-            "src/models/inkling2_mini/weights.cpp",
-            "src/models/inkling2_mini/engine.cpp",
-        ],
-        "cu": [
-            "src/models/inkling2_mini/ops.cu",
-        ],
-        "define": "EXTENSA_MODEL_INKLING2_MINI=1",
     },
 }
 
@@ -264,7 +271,18 @@ def detect_pcre2_windows(pcre2_dir=None, pcre2_static=False, static_crt=False):
 
 
 def detect_cuda_arch():
-    cc_map = {"6.1": "61", "7.5": "75", "8.6": "86", "8.9": "89", "12.0": "120a", "12.1": "121a"}
+    cc_map = {
+        "6.1": "61",
+        "7.5": "75",
+        "8.0": "80",
+        "8.6": "86",
+        "8.9": "89",
+        "9.0": "90a",
+        "10.0": "100a",
+        "10.3": "103a",
+        "12.0": "120a",
+        "12.1": "121a",
+    }
     try:
         out = subprocess.check_output(
             ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
@@ -276,9 +294,12 @@ def detect_cuda_arch():
             cc = out[0].strip()
             if cc in cc_map:
                 return cc_map[cc]
-    except Exception:
-        pass
-    return "120a"
+            reason = f"unsupported GPU compute capability '{cc}'"
+        else:
+            reason = "nvidia-smi returned no GPUs"
+    except (OSError, subprocess.SubprocessError) as exc:
+        reason = f"nvidia-smi failed ({exc})"
+    sys.exit(f"Cannot detect CUDA architecture: {reason}. Pass --cuda-arch=... explicitly for the target GPU.")
 
 
 def detect_cpu_flags(portable=False):
@@ -388,6 +409,7 @@ def generate_windows_ninja(args, models, cxx_sources, cu_sources, defines, exper
 
     main_obj = "build/obj/src/main.cpp.obj"
     lines.append(f"build {main_obj}: cxx src/main.cpp")
+    lines.append(f'  cxxflags = $cxxflags /DEXTENSA_REVISION=\\"{git_revision()}\\"')
     test_objs = []
     for src in TEST_CXX:
         obj = f"build/obj/{src}.obj"
@@ -414,6 +436,18 @@ def generate_windows_ninja(args, models, cxx_sources, cu_sources, defines, exper
 
 
 def generate_linux_ninja(args, models, cxx_sources, cu_sources, defines, experimental=()):
+    launcher = cu_launcher = ""
+    if args.launcher == "ccache":
+        root = Path(__file__).resolve().parent
+        home = Path.home()
+        base = args.ccache_base_dir or (home if home in root.parents else root.parent)
+        # Escape for both Ninja variable expansion and the Linux shell.
+        quoted = shlex.quote(str(base.resolve())).replace("$", "$$")
+        launcher = f"CCACHE_BASEDIR={quoted} ccache "
+        # ccache hashes nvcc's working directory even without debug info.
+        # Keep it for -g so cached debug paths point at this checkout.
+        cu_launcher = launcher if args.debug else f"CCACHE_NOHASHDIR=1 {launcher}"
+
     sanitizers = []
     if args.asan:
         sanitizers.append("address")
@@ -461,13 +495,13 @@ def generate_linux_ninja(args, models, cxx_sources, cu_sources, defines, experim
         "rule cxx",
         "  depfile = $out.d",
         "  deps = gcc",
-        "  command = $cxx $cxxflags -MMD -MF $out.d -c $in -o $out",
+        f"  command = {launcher}$cxx $cxxflags -MMD -MF $out.d -c $in -o $out",
         "  description = CXX $out",
         "",
         "rule cu",
         "  depfile = $out.d",
         "  deps = gcc",
-        "  command = $nvcc $nvccflags -MD -MF $out.d -c $in -o $out",
+        f"  command = {cu_launcher}$nvcc $nvccflags -MD -MF $out.d -c $in -o $out",
         "  description = NVCC $out",
         "",
         "rule link",
@@ -488,6 +522,7 @@ def generate_linux_ninja(args, models, cxx_sources, cu_sources, defines, experim
 
     main_obj = "build/obj/src/main.cpp.o"
     lines.append(f"build {main_obj}: cxx src/main.cpp")
+    lines.append(f'  cxxflags = $cxxflags -DEXTENSA_REVISION=\\"{git_revision()}\\"')
     test_objs = []
     for src in TEST_CXX:
         obj = f"build/obj/{src}.o"
@@ -548,7 +583,7 @@ def generate_vulkan(args, target_os):
                    "include/extensa/models/qwen4_moe/vk_engine.hpp "
                    "src/ops/vk_api.hpp src/ops/vk_igpu_nvfp4_spv.hpp src/ops/vk_router_spv.hpp "
                    "include/extensa/models/qwen4_moe/vk_layers.hpp include/extensa/models/qwen4_moe/vk_model.hpp "
-                   "src/models/qwen4_moe/vk_layers_spv.hpp")
+                   "src/models/qwen4_moe/vk_layers_spv.hpp src/core/cache_paths.hpp")
         rules = [
             "rule vulkan",
             f"  command = cl.exe /nologo /std:c++20 /utf-8 /EHsc /MP {opt} /W3 /Iinclude "
@@ -593,9 +628,13 @@ def main():
     ap.add_argument("--models", default="qwen4_moe", help="Comma-separated model modules (default: qwen4_moe)")
     ap.add_argument("--target-os", choices=["auto", "linux", "windows"], default="auto",
                     help="Target OS for generated Ninja rules (default: auto-detect)")
+    ap.add_argument("--launcher", choices=["none", "ccache"], default="none",
+                    help="Compiler launcher for Linux C++ and CUDA builds (default: none)")
+    ap.add_argument("--ccache-base-dir", type=Path,
+                    help="Override the shared base directory for ccache across worktrees")
     ap.add_argument("--out", default="build.ninja", help="Output Ninja file path (default: build.ninja)")
     ap.add_argument("--cuda-arch", default=None,
-                    help="CUDA SM architecture: 61 (Pascal), 75 (Turing), 86 (RTX 30xx), 89 (RTX 40xx), 120a (RTX 50xx), 121a (default: auto)")
+                    help="CUDA SM architecture: 61 (Pascal), 75 (Turing), 80 (A100), 86 (RTX 30xx), 89 (RTX 40xx), 90a (H100), 100a/103a (B200), 120a (RTX 50xx), 121a (default: auto)")
     ap.add_argument("--cuda-path", default=None, help="CUDA toolkit root (default: auto-detect)")
     ap.add_argument("--pcre2-dir", default=None,
                     help="PCRE2 prefix containing include/ and lib/ on Windows (e.g. C:\\vcpkg\\installed\\x64-windows)")
@@ -624,6 +663,11 @@ def main():
             f.write("\n".join(lines))
         print(summary)
         return
+    if args.launcher == "ccache":
+        if target_os == "windows":
+            ap.error("--launcher=ccache is unsupported on Windows (MSVC+nvcc is untested)")
+        if not shutil.which("ccache"):
+            ap.error("--launcher=ccache requires ccache on PATH")
     if args.cuda_path is None:
         args.cuda_path = detect_cuda_path(target_os=target_os)
     if args.cuda_arch is None:
@@ -658,7 +702,7 @@ def main():
 
     with open(args.out, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
-    print(summary)
+    print(f"{summary}, launcher={args.launcher}")
 
 
 if __name__ == "__main__":

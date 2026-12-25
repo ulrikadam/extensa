@@ -122,8 +122,10 @@ bool gemv_q6_lmhead_argmax_batch(const Q6Matrix& w,
                                  void* stream,
                                  std::string& err);
 
-// Persistent 104-CTA fused Q6_32 lm_head + exact top-K (1 <= batch <= 8, 1 <= top_k <= 64, zero logits round-trip!).
-// `scratch_dev` needs >= batch * cols * 2 + 104 * batch * top_k * 8 bytes (~458 KB for batch=8, top_k=64, cols=2048).
+// Persistent fused Q6_32 lm_head + exact top-K (1 <= batch <= 8, 1 <= top_k <= 64).
+// Full-grid workspace: 104 CTAs, or on large Blackwell 336 for K <= 32 and batch*K <= 256,
+// 240 otherwise. Small vocabularies launch at most ceil(rows / 16) CTAs.
+uint64_t gemv_q6_lmhead_topk_scratch_bytes(uint32_t cols, uint32_t batch, uint32_t top_k);
 bool gemv_q6_lmhead_topk_batch(const Q6Matrix& w,
                                const float* x_dev,
                                uint32_t batch,
@@ -148,12 +150,43 @@ void q6_clear_bitplane_registry(bool free_device_mem = true);
 // Phase 9A bit-exact screened lm_head (always enabled for greedy T==0 on non-sm_61 bitplane matrices).
 bool screened_lmhead_enabled();
 
+// Prime the per-device grid hint at model load. Unprimed devices use the small grids.
+void cache_decode_grid_hint();
+bool large_blackwell_decode();
+bool moe_stream8_enabled();
+
+inline uint32_t lmhead_screen_ctas() {
+    return large_blackwell_decode() ? 336u : 104u;
+}
+
+// Each finalizer warp merges two 16-lane lists. All eight lists need equal trip counts.
+inline uint32_t draft_lmhead_ctas() {
+    constexpr uint32_t small = 104u, large = 336u;
+    static_assert(small % 8u == 0u && large % 8u == 0u);
+    return large_blackwell_decode() ? large : small;
+}
+
+inline uint64_t draft_lmhead_scratch_floats(uint32_t batch) {
+    // 16 uint64 keys plus the FP32 maximum and sum per row and CTA.
+    return static_cast<uint64_t>(batch) * draft_lmhead_ctas() * 34u;
+}
+
 // Runtime overrides for Blackwell sm_120a dense/MoE/lm_head optimizations (used by internal parity tests):
 bool q6_fuse_inputs_enabled();
 void q6_fuse_inputs_set_override(int mode);
 
 bool pdl_v2_enabled();
 void pdl_v2_set_override(int mode);
+// Wave 5B review 9d: current runtime override (-1 = auto/env); tests save/restore with this.
+int pdl_v2_get_override();
+
+// Wave 5B: SINGLE shared EXTENSA_PDL_EARLY_TRIGGER helper (defined once in src/ops/gemv_q6.cu,
+// cached on first use; unset or empty = default on, "0" = off). Every PDL-v2 early-trigger site
+// (MoE gate_up P6, hc_up P1, P2/P3/P4 hc_ple/dflash2) must call this helper -- never re-parse the
+// env locally and never call getenv in the token loop. pdl_early_trigger_set_override() is a
+// test-only runtime override (-1 = auto/env).
+bool pdl_early_trigger_enabled();
+void pdl_early_trigger_set_override(int mode);
 
 // Two-stage register-pipelined persistent T>0 lm_head top-K (default ON; EXTENSA_LMHEAD_TOPK_PIPE=0 disables).
 bool lmhead_topk_pipe_enabled();
@@ -215,6 +248,61 @@ bool hc_read_fused_fp8_batch(const Fp8Matrix& down,
                              std::string& err,
                              const uint16_t* block_inject_bf16 = nullptr,
                              float* inject_out_dev = nullptr);
+
+// Wave 5B F1 (w5a-q6-fusions): Q6 hc.down Split-K GEMV fused with the residual + per-stream
+// RMSNorm prologue (gr_post_residual_rmsnorm) and the block_inject gate over the NEW residual.
+// ResMode 1 = PostAttn (block_out_dev), ResMode 2 = MoeCombine (routed_dev + sigmoid(moe_gate_dev) *
+// shared_dev, has_cpu_mask == 0 guaranteed by the caller). R_in_dev is read-only and R_out_dev is
+// write-only and must NOT alias R_in (designated writer CTAs publish R_new while other CTAs still
+// stream R_in); engine wiring uses a ping-pong R scratch allocated once at init. Partial R overlap
+// (aliasing R_in with any input the kernel streams) is UNSUPPORTED. batch 1..8, Q6 down[256,8192]
+// + FP8 up[8192,256], not sm_61.
+bool hc_read_fused_q6_fp8_batch_with_residual(const Q6Matrix& down,
+                                              const Fp8Matrix& up,
+                                              const float* R_in_dev,
+                                              float* R_out_dev,
+                                              const float* block_out_dev,
+                                              const float* inject_in_dev,
+                                              const float* gamma_dev,
+                                              float eps,
+                                              float* xn_dev,
+                                              float* partial_dev,
+                                              float* mixed_dev,
+                                              uint32_t batch,
+                                              void* stream,
+                                              std::string& err,
+                                              const uint16_t* block_inject_bf16 = nullptr,
+                                              float* inject_out_dev = nullptr,
+                                              uint16_t* mixed_f16_dev = nullptr,
+                                              int res_mode = 1,
+                                              const float* routed_dev = nullptr,
+                                              const float* shared_dev = nullptr,
+                                              const float* moe_gate_dev = nullptr);
+
+// Wave 5B F3 (w5a-q6-fusions): forward-fused GDN output RMSNorm * sigmoid(z) + gdn_out Q6 GEMV
+// for B == 1 (1 launch instead of gdn_out_norm_gate_v2 + gemv_q6). attn_dev and z_dev must not
+// alias (the kernel preloads z[blk=0] before pdl_wait()); attn/z/gamma/y must be 16 B aligned and
+// head_dim == 128 (cols % 1024 == 0); otherwise fall back to the legacy pair.
+bool gemv_q6_gdn_out_norm_gate_b1(const Q6Matrix& w,
+                                  const float* attn_dev,
+                                  const float* z_dev,
+                                  const float* gamma_dev,
+                                  float* y_dev,
+                                  float eps,
+                                  void* stream,
+                                  std::string& err);
+
+// Wave 5B F6-PLE1 (w5a-q6-fusions): fused ple_dequant_fp8 (in-SMEM 2 KB raw FP8 dequant) +
+// ple_key_proj [8192,2048] + ple_val_proj [2048,2048] Q6 GEMVs in ONE heterogeneous PDL-v2
+// launch (3 -> 1). cols must be 2048 and rows % 4 == 0 for both projections.
+bool gemv_q6_ple_key_val_fused(const Q6Matrix& key_w,
+                               const Q6Matrix& val_w,
+                               const uint8_t* ple_fp8_dev,
+                               float weight_scale,
+                               float* key_out_dev,
+                               float* val_out_dev,
+                               void* stream,
+                               std::string& err);
 // y[rows] = W_bf16[rows, cols] @ x[cols]
 // Requires cols % 8 == 0.
 bool gemv_bf16(const uint16_t* w_bf16_dev,
@@ -250,6 +338,32 @@ bool gemv_bf16_pair_batch(const uint16_t* w_a_bf16_dev,
                           uint32_t cols,
                           void* stream,
                           std::string& err);
+
+// Wave 5B F2 (w5a-router-moe-pdl): fused BF16 router GEMV + top-8 softmax + device route plan
+// (replaces gemv_bf16_batch + moe_router_top8_and_plan_batch for the BF16 lw.router_gate path).
+// BF16 fused router is supported ONLY for 1 <= batch <= 8; the Q6 router (router_gate_q6) and
+// wider batches stay on the legacy gemv path. Writes ids/weights in the standard separate layout
+// (pack_weights_after_ids == false semantics -- callers needing the packed ids||weights layout
+// keep the legacy kernel). done_cnt_dev is a persistent 4-byte zero-initialized device counter
+// that the last CTA self-resets to 0 (100% CUDA-graph-replay safe, zero per-replay memset).
+bool moe_router_bf16_top8_plan_batch(const uint16_t* router_gate_bf16_dev,
+                                     const float* x_dev,
+                                     float* logits_out_dev,
+                                     int32_t* ids_dev,
+                                     float* weights_dev,
+                                     const int32_t* layer_expert_to_slot_dev,
+                                     const uint8_t* cache_base,
+                                     uint64_t slot_bytes,
+                                     uint32_t batch,
+                                     uint32_t* done_cnt_dev,
+                                     const uint8_t** out_unique_slots_dev,
+                                     uint32_t* out_unique_off_dev,
+                                     uint32_t* out_unique_cnt_dev,
+                                     uint32_t* out_pair_tok_dev,
+                                     float* out_pair_w_dev,
+                                     uint32_t* out_num_unique_hits_dev,
+                                     void* stream,
+                                     std::string& err);
 
 // Fused top-K NVFP4 routed experts (ModelOpt raw safetensors packed slot layout):
 //   inter_dev[k, r] = silu(gate_k[r] @ x) * (up_k[r] @ x)    for k=0..topk-1, r=0..inter_dim-1
@@ -365,6 +479,10 @@ inline uint64_t nvfp4_act_scratch_bytes(uint32_t n_rows, uint32_t cols) {
 // If x_f16_ready is true, skips converting x_dev -> x_f16_dev (reusing shared_expert_fused's x_f16!).
 // When x_fp4_scratch_dev & inter_fp4_scratch_dev are supplied on Blackwell sm_120a with batch >= 1024
 // (or force_fp4_tc = true), high-multiplicity experts (cnt >= 32) run on native mma.m16n8k64 NVFP4 Tensor Cores!
+// With fixed_acc_dev ([batch * hidden * 2] floats, zeroed by the caller) the batched FP16/FP4 tensor-core kernels
+// accumulate there exactly and in any CTA order, so repeat runs match bit for bit; moe_fixed_acc_add_f32 adds it
+// to out_dev after the last wave. Other paths (batch < 64, sm_61, fallbacks) and nonfinite or >= 2^15
+// contributions still use float atomics on out_dev, which keeps zero_out semantics unchanged.
 bool nvfp4_experts_batch_grouped(const uint8_t* const* unique_slots_dev,
                                  const uint32_t* unique_off_dev,
                                  const uint32_t* unique_cnt_dev,
@@ -397,7 +515,11 @@ bool nvfp4_experts_batch_grouped(const uint8_t* const* unique_slots_dev,
                                  uint8_t* inter_fp4_scratch_dev = nullptr,
                                  uint32_t wave_total_pairs = 0u,
                                  bool wave_has_small_cnt = true,
-                                 bool force_fp4_tc = false);
+                                 bool force_fp4_tc = false,
+                                 float* fixed_acc_dev = nullptr);
+
+// out[i] += the exact fixed-point sum held in acc[2i], acc[2i + 1], for n (even) routed-MoE outputs.
+bool moe_fixed_acc_add_f32(const float* acc_dev, float* out_dev, size_t n, void* stream, std::string& err);
 
 // sm_61 Pascal dp4a grouped NVFP4 routed experts: same contract as nvfp4_experts_batch_grouped
 // using int8-unpacked E2M1 __dp4a kernels (separate entry so the FP16/FP4 TC path stays untouched).

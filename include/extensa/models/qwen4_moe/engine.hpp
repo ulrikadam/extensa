@@ -6,6 +6,7 @@
 #include "extensa/models/qwen4_moe/decode_graph.hpp"
 #include "extensa/models/qwen4_moe/dflash2.hpp"
 #include "extensa/models/qwen4_moe/ops.hpp"
+#include "extensa/models/qwen4_moe/ops_spec_fold.hpp"
 #include "extensa/models/qwen4_moe/suffix_cache.hpp"
 #include "extensa/models/qwen4_moe/vision.hpp"
 #include "extensa/models/qwen4_moe/weights.hpp"
@@ -53,6 +54,9 @@ struct LayerJoinStats {
 
 struct EngineStats {
     uint64_t tokens_processed{0};
+    // Prompt-path coverage: tokens that ran a forward_prefill_gpu leaf batch vs tokens that entered forward_chunk.
+    uint64_t prefill_gpu_tokens{0};
+    uint64_t chunk_forward_tokens{0};
     uint64_t expert_cache_hits{0};
     uint64_t expert_cache_misses{0};
     uint64_t decode_expert_hits{0};
@@ -281,7 +285,18 @@ PrefillMegaBatchPlan compute_prefill_megabatch_plan(uint32_t requested_batch,
                                                     bool hybrid_cpu_enabled = false,
                                                     uint32_t max_batch_cap = PrefillMegaBatchPlan::kHardMaxBatch,
                                                     bool pf_f32 = false,
-                                                    uint64_t expert_slot_bytes = Qwen4A3BShape::kExpertSlotBytes);
+                                                    uint64_t expert_slot_bytes = Qwen4A3BShape::kExpertSlotBytes,
+                                                    bool host_released = false,
+                                                    bool deterministic_prefill = false);
+
+// Slot count to hand compute_prefill_megabatch_plan(): once the host expert arena is released (24 GB+ all-VRAM)
+// only slots above the 10,240 resident experts are borrowable, so the planner sees exactly that budget (+64).
+uint32_t prefill_plan_slots(uint32_t active_expert_slots, bool host_released);
+// One-shot stderr warning when a GPU-eligible prefill degrades to 16-token chunks.
+void warn_chunked_prefill_fallback_once(uint32_t active_expert_slots, uint32_t batch);
+// True on >= 48 GiB RAM hosts (with >= 32 GiB available) whose experts are RAM-resident (not mmap/file-backed):
+// selects buffered PLE reads and the 256 MiB PLE row cache by default.
+bool high_ram_ple_host(bool experts_file_backed);
 
 struct PrefillMoeSplit {
     uint32_t cpu_experts{0u};
@@ -434,7 +449,8 @@ public:
               DFlash2Drafter* drafter = nullptr,
               uint64_t vram_headroom_mib = 64,
               uint32_t ple_cache_mb = 0,
-              bool q4_kv = false);
+              bool q4_kv = false,
+              bool direct_ple_explicit = false);
     void release();
     bool has_drafter() const { return drafter_ != nullptr && drafter_->is_loaded(); }
 
@@ -527,6 +543,19 @@ public:
                      const server::JsonGrammarRunner* grammar = nullptr,
                      server::ToolChoiceRunner* tool_choice = nullptr);
 
+    // forward_token(token_id, true) + sample_next(...) in one call (non-speculative B=1 decode loops).
+    // Plain greedy requests (T <= 0, repetition_penalty == 1, no active grammar / constraining tool_choice) on the
+    // all_vram B=1 graph run final_hc_mixer + a fused (screened) lm_head argmax inside the flat 40-layer graph and
+    // copy back only the 4-byte token id; d_logits_ is then scratch, NOT logits. Everything else is exactly
+    // forward_token() + sample_next(). Callers that read d_logits_ (dump-logits) must use forward_token().
+    bool forward_token_and_sample(int32_t token_id,
+                                  const SamplingParams& params,
+                                  const std::vector<int32_t>& recent_tokens,
+                                  int32_t& out_token,
+                                  std::string& err,
+                                  const server::JsonGrammarRunner* grammar = nullptr,
+                                  server::ToolChoiceRunner* tool_choice = nullptr);
+
     // Run one lossless DFlash2 draft + target verify + fast GPU rollback + commit round.
     // `anchor_tok` is the already-sampled token sitting at `pos_` (not yet forwarded through target).
     // Appends 1..min(block_size, max_new_tokens) newly emitted tokens to `out_tokens` (stopping at EOS/EOT).
@@ -598,6 +627,9 @@ public:
     void set_profile(bool enabled) { profile_ = enabled; }
     void set_deterministic_promotions(bool enabled) { deterministic_promotions_ = enabled; }
     bool deterministic_promotions() const { return deterministic_promotions_; }
+    // All-VRAM batched prefill sums routed experts exactly, so repeat runs give identical bits (costs prefill speed).
+    void set_deterministic_prefill(bool enabled) { deterministic_prefill_ = enabled; }
+    bool deterministic_prefill() const { return deterministic_prefill_; }
     void set_spec_window(uint32_t w) { spec_window_ = std::clamp(w, 2u, kMaxVerifyWindow); }
     uint32_t spec_window() const { return spec_window_; }
     void set_spec_relaxed(float tau, float min_entropy = 1.2f) {
@@ -606,7 +638,7 @@ public:
         spec_relaxed_override_ = true;
     }
     SpecRelaxedConfig spec_relaxed() const {
-        return spec_relaxed_override_ ? spec_relaxed_ : spec_relaxed_from_env();
+        return spec_relaxed_;
     }
     CrossRequestSuffixCache& suffix_cache() { return suffix_cache_; }
     const CrossRequestSuffixCache& suffix_cache() const { return suffix_cache_; }
@@ -663,6 +695,21 @@ private:
                              uint32_t vision_emb_count = 0u,
                              const int32_t* d_mrope_pos3d_all = nullptr,
                              bool defer_restore = false);
+    // forward_prefill_gpu body; the public wrapper flushes deferred borrowed slots on every failed exit.
+    bool forward_prefill_gpu_impl(const int32_t* token_ids,
+                                  uint32_t batch,
+                                  bool compute_last_logits,
+                                  std::string& err,
+                                  CancelCheck cancel,
+                                  bool* out_cancelled,
+                                  const uint16_t* vision_embs_bf16,
+                                  uint32_t* vision_cursor,
+                                  uint32_t vision_emb_count,
+                                  const int32_t* d_mrope_pos3d_all,
+                                  bool defer_restore);
+    // Expert slots that would remain active after ensure_kv_pages(needed_tokens) carves new VRAM KV pages
+    // (simulates the VRAM page branch only; idx_scores growth is re-checked after the real allocation).
+    uint32_t estimate_active_slots_after_kv(uint32_t needed_tokens) const;
     // Safety net for >4K chunked prefill: restores any deferred low-water tail slots from host
     // so cancellation, error, reset, or tiny-VRAM fallback exits never leave corrupted resident experts.
     bool flush_deferred_borrowed_slots(std::string& err);
@@ -743,7 +790,18 @@ private:
     static constexpr uint32_t kMaxMultimodalCheckpoints = 4;
     static constexpr uint32_t kMaxVisionEmbCacheEntries = 64;
     static constexpr uint64_t kMaxVisionEmbCacheBytes = 256ull << 20;  // 256 MiB RAM cap for BF16 vision embeddings
-    static constexpr uint64_t kMaxCheckpointRamBytes = 1536ull << 20;  // 1.5 GiB unique-RAM cap (laptop-safe)
+    static constexpr uint64_t kMaxCheckpointRamBytes = 1536ull << 20;      // 1.5 GiB default cap (laptop-safe)
+    static constexpr uint64_t kMaxHighMemCheckpointRamBytes = 8192ull << 20;  // up to 8 GiB on 64 GB+ servers
+    static uint64_t checkpoint_ram_cap_for(const HostMemInfo& hmem) {
+        if (hmem.available_bytes > 0 && hmem.available_bytes < (4ull << 30)) {
+            return RadixPrefixCache::kLowMemoryCap;
+        }
+        if (hmem.available_bytes >= (16ull << 30)) {
+            return std::clamp<uint64_t>(hmem.available_bytes / 4ull, kMaxCheckpointRamBytes,
+                                        kMaxHighMemCheckpointRamBytes);
+        }
+        return kMaxCheckpointRamBytes;
+    }
     static constexpr uint32_t kLazyStreamMinNewTokens = 16384u;
     static constexpr int64_t kLazyStreamMinIntervalSec = 60;
     struct VisionEmbCacheEntry {
@@ -784,6 +842,15 @@ private:
     void* ev_pcie_dma_done_{nullptr};
     void* ev_commit_fork_{nullptr};
     void* ev_commit_done_{nullptr};
+    // Large-Blackwell all_vram only (created iff ops::large_blackwell_decode(); 0 arena VRAM): parallel CUDA graph
+    // branch running the shared expert concurrently with router -> plan -> grouped experts (fork/join per layer).
+    void* moe_aux_stream_{nullptr};
+    void* ev_moe_fork_{nullptr};
+    void* ev_moe_join_{nullptr};
+    // Fences the pinned h_b_ple_fp8_ staging buffer: recorded on stream_ after its H2D copy, synced before the next
+    // round overwrites it. Cleared only after a sync of that event or a full stream sync in release().
+    void* ev_ple_h2d_{nullptr};
+    bool ple_h2d_recorded_{false};
     void* ev_arm_start_{nullptr};
     void* ev_arm_end_{nullptr};
     bool arm_probe_pending_{false};
@@ -791,9 +858,18 @@ private:
     bool commit_pending_{false};
     bool profile_{false};
     bool deterministic_promotions_{false};
+    bool deterministic_prefill_{false};  // EXTENSA_DETERMINISTIC_PREFILL at init; dump-logits turns it on
     uint32_t spec_window_{8};
     SpecRelaxedConfig spec_relaxed_{};
     bool spec_relaxed_override_{false};
+    int adaptive_v_mode_{0};
+    float draft_scale_{0.6f};
+    float draft_top_p_{0.9f};
+    float trim_override_{0.0f};
+    bool sam_skip_on_{true};
+    uint32_t sam_min_match_{5};
+    bool sam_min_explicit_{false};
+    bool draft_vocab_explicit_{false};
     CrossRequestSuffixCache suffix_cache_{};
     std::vector<int32_t> suffix_req_buf_;
     int32_t suffix_req_last_pos_{-1};
@@ -910,6 +986,39 @@ private:
     float* d_mixed_{nullptr};
     float* d_block_out_{nullptr};
 
+    // Wave 5B W5 scratch: allocated ONLY when the matching EXTENSA_W5_F* switch is on at init
+    // (zero VRAM delta when every switch is off). F1 ping-pong R/inject outputs: the fused
+    // hc_read_fused_q6_fp8_batch_with_residual kernel forbids R_in == R_out (designated writer
+    // CTAs publish R_new while other CTAs still stream R_in), so R_out lands in this scratch and
+    // the updated residual/inject are copied back to d_R_/d_hc_inject_ once per HC read.
+    // Partial R overlap is unsupported. Graph-capture safe (fixed pointers, D2D copies only).
+    float* d_w5_f1_r_{nullptr};             // kHcStreamDim floats (single-token path)
+    float* d_w5_f1_inj_{nullptr};           // kHcCount floats (single-token path)
+    uint32_t* d_w5_router_done_{nullptr};   // F2: 4-byte self-resetting router retirement counter (zero at alloc)
+
+    // Wave 5C unified spec graph (EXTENSA_UNIFIED_SPEC_GRAPH, default OFF): device-indirect
+    // accept + state-commit tail. Allocated ONLY when the switch is on at init (zero VRAM delta
+    // when off). Per round: ONE H2D of the pinned h_w5c_params_ into d_w5c_params_, ONE graph
+    // replay of the accept -> GDN/PLE/QSA commit -> DFlash2 reseed tail, ONE D2H of the result
+    // (reuses the existing d_verify_res_/h_verify_res_ slots) + ONE stream sync.
+    bool w5c_unified_ready_{false};
+    bool w5c_reanchor_{false};
+    kernels::VerifyAcceptParams* d_w5c_params_{nullptr};
+    kernels::VerifyAcceptParams* h_w5c_params_{nullptr};  // pinned host fill slot
+    kernels::QsaLayerCommitDesc* d_w5c_qsa_descs_{nullptr};  // filled once at init (stable views)
+    // Registered host BF16 embedding table: device-readable rows for the DFlash2
+    // anchor-embed reseed kernel (spec_fold_df2_load_anchor_embed_dev). nullptr when off.
+    uint16_t* w5c_emb_mapped_{nullptr};
+    // Unified spec-tail graph cache: <= 8 keys (bit0 greedy, bit1 GDN f16_inline, bit2 tree).
+    // Everything round-varying flows through the params/result device slots, never recapture.
+    struct W5cSpecGraphSlot {
+        bool capture_failed{false};  // Eager until release for this key.
+        void* exec{nullptr};
+    };
+    std::array<W5cSpecGraphSlot, 8> w5c_graph_slots_{};
+    uint64_t w5c_graph_captures_{0};
+    uint64_t w5c_unified_rounds_{0};
+
     uint8_t* d_ple_raw_fp8_{nullptr};
     float* d_ple_emb_{nullptr};
     float* d_ple_key_raw_{nullptr};
@@ -953,6 +1062,9 @@ private:
     uint8_t* d_miss_staging_{nullptr};  // fallback if cache_slots < 8
 
     float* d_logits_{nullptr};
+    // Bytes actually reserved for d_logits_ (>= rows * kVocabSize * 4). Large-Blackwell all_vram no-drafter builds
+    // widen the 1-row buffer to the B=1 screened lm_head scratch; every other configuration keeps the exact size.
+    size_t logits_alloc_bytes_{0};
     int32_t* d_argmax_id_{nullptr};
 
     // DFlash2 + Stage 6A SAM verify rollback buffers (Stage 4 R4 immutable GDN state/conv/PLE -> V=16 fits cleanly!)
@@ -1015,6 +1127,9 @@ private:
     float* d_b_hc_lo_{nullptr};            // 32 x 256
     float* d_b_hc_gate_{nullptr};          // 32 x 8192
     float* d_b_hc_inject_{nullptr};        // 32 x 4
+    // Wave 5B F1 batched ping-pong scratch (chunk path; the fused launcher caps at 8 tokens/call):
+    float* d_b_w5_f1_r_{nullptr};          // 8 x kHcStreamDim
+    float* d_b_w5_f1_inj_{nullptr};        // 8 x kHcCount
     float* d_b_mixed_{nullptr};            // 32 x 2048
     float* d_b_block_out_{nullptr};        // 32 x 2048
     float* d_b_tmp8192_{nullptr};          // 32 x 8192 (reused for ple_key/query/gated/norm, gdn_qkv, qsa_qfull)
@@ -1300,7 +1415,7 @@ inline uint64_t nvfp4_opt_inter_scratch_bytes(uint32_t max_pairs,
 // Compute-bound 1-term Blackwell sm_120a mxf4nvf4 grouped MoE prefill kernel:
 // Exact GPU tile table (0 empty CTAs, handles ALL cnt >= 1 uniformly with 0 F16 fallback),
 // ldmatrix.x4/x2, L2 Evict::first weights, redux.sync.max.abs.f32 quantization, opaque() pin,
-// and coalesced float2 relaxed atomicAdd epilogue.
+// and coalesced float2 relaxed atomicAdd epilogue. fixed_acc_dev has the nvfp4_experts_batch_grouped contract.
 bool nvfp4_experts_batch_grouped_opt(const uint8_t* const* unique_slots_dev,
                                      const uint32_t* unique_off_dev,
                                      const uint32_t* unique_cnt_dev,
@@ -1327,7 +1442,8 @@ bool nvfp4_experts_batch_grouped_opt(const uint8_t* const* unique_slots_dev,
                                      uint8_t* x_opt_scratch_dev,
                                      bool x_opt_ready,
                                      uint8_t* inter_opt_scratch_dev,
-                                     uint32_t wave_total_pairs);
+                                     uint32_t wave_total_pairs,
+                                     float* fixed_acc_dev = nullptr);
 
 // Full-rate QMMA.SF (2.0x FP8-TC) dense prefill GEMM (M >= 64, long-K, zero-softmax, fused outer-vec scales):
 // Y[batch, rows] = alpha * (X_fp8[batch, cols] @ W_fp8[rows, cols]^T) * w_row_scales[rows] * x_tok_scales[batch].
