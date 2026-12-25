@@ -513,6 +513,81 @@ def generate_linux_ninja(args, models, cxx_sources, cu_sources, defines, experim
     return lines, summary
 
 
+def generate_vulkan(args, target_os):
+    """Build the Vulkan parity tests and, with --vulkan, the extensa command, without CUDA or Vulkan headers.
+
+    Only the command needs PCRE2, for the tokenizer.
+    """
+    windows = target_os == "windows"
+    exe = ".exe" if windows else ""
+    engine = ["src/ops/vk_igpu_nvfp4.cpp", "src/models/qwen4_moe/vk_layers.cpp", "src/models/qwen4_moe/vk_model.cpp",
+              "src/core/safetensors.cpp", "src/core/json.cpp", "src/core/io_uring_store.cpp"]
+    targets = {
+        "extensa-vulkan-test": ["tests/test_vulkan_nvfp4.cpp", "tests/test_vulkan_attention.cpp",
+                                "tests/test_vulkan_gdn.cpp", "tests/test_vulkan_layer.cpp",
+                                "tests/test_vulkan_model.cpp"] + engine,
+    }
+    if args.vulkan:
+        targets["extensa"] = ["src/main_vulkan.cpp", "src/tokenizer/tiktoken_bpe.cpp", "src/models/qwen4_moe/vk_engine.cpp",
+                              "src/server/http_server.cpp", "src/server/anthropic_protocol.cpp",
+                              "src/server/json_grammar.cpp", "src/server/tool_calling.cpp"] + engine
+    binaries = [f"build/{name}{exe}" for name in targets]
+    if windows:
+        opt = "/Od /Z7" if args.debug else "/O2"
+        # Explicit headers avoid depending on the localized MSVC /showIncludes prefix.
+        headers = ("tests/vulkan_test.hpp include/extensa/core/assert.hpp include/extensa/core/json.hpp "
+                   "include/extensa/core/io_uring_store.hpp include/extensa/core/safetensors.hpp "
+                   "include/extensa/core/sampling.hpp include/extensa/core/win_compat.hpp "
+                   "include/extensa/models/qwen4_moe/shape.hpp include/extensa/ops/vk_igpu_nvfp4.hpp "
+                   "include/extensa/ops/detail/fp16_scalar.hpp include/extensa/ops/philox.hpp "
+                   "include/extensa/tokenizer/tiktoken_bpe.hpp include/extensa/core/memory.hpp "
+                   "include/extensa/core/radix_prefix_cache.hpp include/extensa/server/anthropic_protocol.hpp "
+                   "include/extensa/server/engine_iface.hpp include/extensa/server/http_server.hpp "
+                   "include/extensa/server/json_grammar.hpp include/extensa/server/stop_filter.hpp "
+                   "include/extensa/server/tool_calling.hpp include/extensa/server/tool_choice.hpp "
+                   "include/extensa/models/qwen4_moe/vk_engine.hpp "
+                   "src/ops/vk_api.hpp src/ops/vk_igpu_nvfp4_spv.hpp src/ops/vk_router_spv.hpp "
+                   "include/extensa/models/qwen4_moe/vk_layers.hpp include/extensa/models/qwen4_moe/vk_model.hpp "
+                   "src/models/qwen4_moe/vk_layers_spv.hpp")
+        rules = [
+            "rule vulkan",
+            f"  command = cl.exe /nologo /std:c++20 /utf-8 /EHsc /MP {opt} /W3 /Iinclude "
+            "/D_CRT_SECURE_NO_WARNINGS /DENABLE_EXPERIMENTAL_VK_IGPU=1 $flags /Fo$objdir/ /Fe$out $in $libs"
+            + (" /link /DEBUG" if args.debug else ""),
+        ]
+        for (name, sources), binary in zip(targets.items(), binaries):
+            objdir = f"build/obj/{name}"
+            os.makedirs(objdir, exist_ok=True)  # cl.exe does not create it
+            rules += [f"build {binary}: vulkan {' '.join(sources)} | {headers}", f"  objdir = {objdir}"]
+            if name == "extensa":
+                pcre2, lib, static, use_mt = detect_pcre2_windows(
+                    pcre2_dir=args.pcre2_dir, pcre2_static=args.pcre2_static, static_crt=args.static)
+                if not pcre2:
+                    raise SystemExit("PCRE2 not found: pass --pcre2-dir (see README)")
+                rules += [f'  flags = {"/MT" if use_mt else "/MD"} {"/DPCRE2_STATIC " if static else ""}'
+                          f'"/I{_win_join(pcre2, "include")}"'.replace(":", "$:"),
+                          f'  libs = "{_win_join(pcre2, "lib", lib)}" shell32.lib ws2_32.lib'.replace(":", "$:")]
+    else:
+        opt = "-O0 -g" if args.debug else "-O3"
+        rules = [
+            "rule cxx",
+            "  deps = gcc",
+            "  depfile = $out.d",
+            f"  command = {args.cxx} -std=c++20 {opt} -Wall -Iinclude -DENABLE_EXPERIMENTAL_VK_IGPU=1 "
+            "-MMD -MF $out.d -c $in -o $out",
+            "rule link",
+            f"  command = {args.cxx} $in $libs -luring -lpthread -ldl -o $out",
+        ]
+        objects = {src: f"build/obj/vulkan/{src}.o" for sources in targets.values() for src in sources}
+        rules += [f"build {obj}: cxx {src}" for src, obj in objects.items()]
+        for (name, sources), binary in zip(targets.items(), binaries):
+            rules.append(f"build {binary}: link {' '.join(objects[src] for src in sources)}")
+            if name == "extensa":
+                rules.append("  libs = -lpcre2-8")
+    rules.extend([f"default {' '.join(binaries)}", ""])
+    return rules, f"Configured {args.out}: {', '.join(binaries)} (Vulkan, no CUDA)"
+
+
 def main():
     ap = argparse.ArgumentParser(description="Configure Extensa ninja build")
     ap.add_argument("--models", default="qwen4_moe", help="Comma-separated model modules (default: qwen4_moe)")
@@ -537,9 +612,18 @@ def main():
     ap.add_argument("--tsan", action="store_true", help="Enable ThreadSanitizer on Linux C++ targets (mutually exclusive with --asan)")
     ap.add_argument("--enable-npu-vision", action="store_true", help="Enable experimental Intel NPU vision backend (OpenVINO C API)")
     ap.add_argument("--enable-vk-igpu", action="store_true", help="Enable experimental Vulkan iGPU NVFP4 MoE co-processor")
+    ap.add_argument("--vulkan", action="store_true",
+                    help="Build the extensa generate/tokenize commands for discrete Vulkan GPUs, and their tests (no CUDA)")
+    ap.add_argument("--vulkan-test-only", action="store_true", help="Build the Vulkan kernel and Qwen4 layer tests (no CUDA)")
     args = ap.parse_args()
 
     target_os = ("windows" if _is_windows_host() else "linux") if args.target_os == "auto" else args.target_os
+    if args.vulkan or args.vulkan_test_only:
+        lines, summary = generate_vulkan(args, target_os)
+        with open(args.out, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines))
+        print(summary)
+        return
     if args.cuda_path is None:
         args.cuda_path = detect_cuda_path(target_os=target_os)
     if args.cuda_arch is None:

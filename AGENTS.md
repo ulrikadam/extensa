@@ -22,6 +22,7 @@ One row per file or directory; public headers mirror `src/` under `include/exten
 | Path | Owns |
 |---|---|
 | `src/main.cpp` | CLI entry: `inspect`, `tokenize`, `load-test`, `generate`, `dump-logits`, `serve`, `setup`, `--help`, `--version` |
+| `src/main_vulkan.cpp` | CLI entry of the CUDA-free `--vulkan` build: `generate`, `serve`, `tokenize` |
 | `src/core/` | Shared runtime: safetensors loader, device memory arenas (`memory.cu`), expert store (RAM/mmap), `io_uring`/IOCP NVMe reads, radix prefix cache, JSON |
 | `src/core/agent_setup.cpp`, `include/extensa/core/agent_setup.hpp` | Zero-dependency `extensa setup` CLI helper (`pi`, `omp`, `claude-code`, `codex`, `opencode`; dry-run, atomic `0600` apply, conflict guard, check, uninstall) |
 | `src/ops/` | Shared CUDA/CPU compute plus Qwen4-specific kernels, grouped below |
@@ -52,6 +53,8 @@ One row per file or directory; public headers mirror `src/` under `include/exten
 | `src/models/qwen4_moe/ops_hc_ple.cu` | Hyper-connections, MoE router, gated shared expert, PLE dequant/conv, argmax and repetition penalty |
 | `src/models/qwen4_moe/dflash2.cpp`, `dflash2_ops.cu`, `spec_tree.cpp` | DFlash2 drafter and speculation trees |
 | `src/models/qwen4_moe/weights.cpp`, `config.cpp`, `lora*.{cpp,cu}` | Weight loading/packing, config parsing, LoRA |
+| `src/models/qwen4_moe/vk_layers.cpp`, `vk_model.cpp` | Decoder layers, sparse attention indexer, expert cache and full text model on a discrete Vulkan GPU, no CUDA (built only with `--vulkan` or `--vulkan-test-only`) |
+| `src/models/qwen4_moe/vk_engine.cpp` | Vulkan model behind the HTTP server: state snapshots, prefix reuse, sampling (built only with `--vulkan`) |
 | `src/models/qwen4_moe/vision.cpp`, `vision_ops.cu`, `vision_npu.cpp` | Vision encoder; `vision_npu.cpp` is built only with `--enable-npu-vision` |
 | `src/models/inkling2_mini/` | Inkling-2-Mini model: config, weights, engine, ops (portability target) |
 | `src/server/` | OpenAI/Anthropic-compatible HTTP server (`http_server.cpp`), Anthropic protocol, tool calling, JSON grammar |

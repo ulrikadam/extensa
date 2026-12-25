@@ -3583,6 +3583,7 @@ int run_openai_server(const ServerHooks& hooks,
     auto last_sleep_attempt = Clock::time_point::min();
     bool engine_dirty = false;
     std::optional<PendingThinkCompact> pending_compact;
+    bool idle_work = bool(hooks.idle_step);
     // Both sleep_now and the caller after return flush the live prefix. Reset
     // invalid history first, leaving completed radix checkpoints available.
     auto prepare_teardown = [&]() {
@@ -3663,9 +3664,10 @@ int run_openai_server(const ServerHooks& hooks,
         }
 
         ParsedWorkItem item;
-        const auto pop_st = gpu_queue.pop_wait(item, 500);
+        const auto pop_st = gpu_queue.pop_wait(item, idle_work ? 0 : 500);
         if (pop_st == BoundedQueue<ParsedWorkItem>::PopStatus::Timeout) {
             if (hooks.idle_maintenance) hooks.idle_maintenance();
+            idle_work = hooks.idle_step && hooks.idle_step();
             const bool retry_failed = sleep_failed_flag.load(std::memory_order_acquire);
             if (cfg.idle_sleep_sec > 0 && hooks.is_awake && hooks.sleep_now &&
                 (hooks.is_awake() || retry_failed)) {

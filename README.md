@@ -101,6 +101,64 @@ export ANTHROPIC_BASE_URL="http://127.0.0.1:8087" ANTHROPIC_API_KEY="local-exten
 export OPENAI_BASE_URL="http://127.0.0.1:8087/v1"  OPENAI_API_KEY="local-extensa"
 ```
 
+## Experimental Vulkan backend on discrete GPUs
+
+`extensa generate`, `extensa serve` and `extensa tokenize` can run without CUDA on a discrete Vulkan GPU (tested on an AMD Radeon RX 7800 XT under Windows). A conversation holds 32,768 tokens by default. `dump-logits`, `inspect`, images, LoRA and DFlash2 still require CUDA. This build also needs PCRE2, see the prerequisites above.
+
+```sh
+python configure.py --vulkan   # on Windows, add --pcre2-dir <prefix>
+ninja
+./build/extensa generate <model_dir> --prompt "Why is the sky blue?" --max-tokens 500
+./build/extensa serve <model_dir>   # OpenAI/Anthropic API on http://127.0.0.1:8087
+```
+
+`serve` accepts local connections only and has no `--host` or `--api-key-file` option in this build. `--idle-sleep N` frees the VRAM after N idle seconds. While idle, `serve` loads the experts that past runs used most. Both commands record these uses when they end, in the file set by `--expert-profile` (default `extensa/warm-cache/` in the user cache directory).
+
+By default the expert cache leaves about 3 GiB of VRAM free. `--expert-slots N` overrides its size at 1.69 MiB per expert. Run `extensa --help` for sampling options.
+
+`--ctx N` sets the context length, up to 262,144 tokens. The attention cache takes 11.6 KiB of VRAM per token with `generate`. `serve` allocates three such caches so that it can switch between three conversations without reading them again. A larger context therefore leaves less room for experts. On the RX 7800 XT, the first 5,700-token prompt after startup was read at about 280 tokens/s. Prompts are read in windows of up to 2,048 tokens, and a cancelled request stops at the end of its window.
+
+### Tests
+
+The standalone test runs BF16 and Q6 matrix-vector products and the routed branch of Qwen4 MoE on a discrete GPU. Vulkan packs BF16 weights into Extensa's Q6Block1024 layout, computes 256 router logits per token, selects the top eight experts (lower ID wins ties), and normalizes their weights. The host groups the selected slots for upload. Vulkan then runs the NVFP4 gate, up, SiLU and weighted down projections. The test can also run the full model from token IDs.
+
+Use an x64 Visual Studio developer shell on Windows, or a C++20 compiler and liburing on Linux. The build needs Python and Ninja. The test loads Vulkan at runtime and uses embedded shaders, so it needs neither CUDA nor the Vulkan SDK.
+
+```sh
+python configure.py --vulkan-test-only
+ninja
+./build/extensa-vulkan-test
+```
+
+On Windows the executable is `build\extensa-vulkan-test.exe`. All tests use synthetic activations and compare against a scalar CPU reference. The executable returns a nonzero exit code on failure.
+
+| Arguments | Weight source |
+|---|---|
+| None | Deterministic synthetic weights |
+| `<model_dir>` | Layer 0 experts 0 and 1 from Qwen4-35B-A3B-NVFP4 safetensors, synthetic routing test |
+| `--routed <model_dir>` | Also test layer 0 routing in both BF16 and Q6 with the selected NVFP4 experts from safetensors |
+| `--q6 <model_dir> <tensor_name>` | Test just one BF16 matrix from safetensors, such as `lm_head.weight`, in row tiles |
+| `--attention [model_dir]` | Test RMSNorm, causal attention and layer 3 Q6 projections. With a directory, read the four projection matrices and two normalization vectors from safetensors. |
+| `--layer [model_dir [index]]` | Test complete decoder layers. Without a directory, run synthetic layers 1–3. With one, load the given layer (default 0) and its 256 experts from safetensors. |
+| `--cache [model_dir [slots]]` | Test the VRAM expert cache. With a directory, stream the experts of layers 0–4 from safetensors through a cache of `slots` experts (default 512, minimum 128) and compare with fully resident layers. |
+| `--index [model_dir [tokens]]` | Test the sparse attention of layer 3 past 2048 tokens (default 4096): exact block selection and attention output. With a directory, load the layer from safetensors. |
+| `--model model_dir token_file slots [generate]` | Run the whole model on a file of whitespace-separated token IDs, report next-token loss, expert cache hits and speed, then print `generate` greedy token IDs. 6500 slots use about 13 GiB of VRAM. |
+| `--gdn [model_dir]` | Test Gated DeltaNet state and layer 0 linear attention. With a directory, load the five projections, convolution, decay parameters and norm weights from safetensors. |
+
+The Gated DeltaNet test runs Q6 QKV and Z projections, BF16 A and B projections, causal convolution, the recurrent update, gated RMSNorm and the Q6 output projection. It uses synthetic hidden states and transfers intermediate results via host memory between projections. Each of the 30 GDN layers keeps its own three-token convolution history and recurrent state on the GPU. The recurrence runs in FP32 within a window of 1–16 tokens and saves the state in FP16 at each commit. Position zero starts a new sequence. Further windows must append at the committed length. A preview leaves both buffers unchanged.
+
+The layer test runs hyper-connections, residual streams, GDN or QSA, routed and shared experts, and the layer 1 PLE block with all weights and activations in VRAM. Consecutive layers whose experts are all resident use a single queue submission. Other experts go through a VRAM cache filled on demand from the original safetensors files or host memory, with decayed-frequency eviction. The test compares each stage with an FP64 CPU reference and checks that chained, split and streamed execution match bit for bit.
+
+The attention test covers the dense portion of Qwen4 QSA. It applies per-head RMSNorm and partial RoPE (64 of 256 dimensions), then gated grouped-query attention with 16 query heads and two KV heads. The GPU stores INT8 keys and values with one FP16 scale per 64 values. The ten attention layers have separate caches for positions 0–2047. Starting at a previous position replaces the cached suffix. Requests beyond this limit fail. The layer and index tests cover longer sequences, where a sparse indexer picks 2048 tokens for each query.
+
+The layer 3 test uses synthetic hidden states, RMS epsilon `1e-6` and RoPE theta `1e7`. It checks each Q6 projection against CPU decoding and the attention calculation against a two-pass CPU softmax. It transfers intermediate results via host memory between projections.
+
+The discrete backend retains one BF16 tile (up to 8192 rows, 8192 columns, even column count, 32 MiB total) and its Q6 representation in VRAM. Q6 requires a multiple of 1024 columns. The test compares Vulkan output against CPU decoding of the same packed weights (`GPU_vs_CPU_L2`) and reports the effect of quantization separately (`Q6_vs_BF16_L2`). The 1.5% quantization limit applies to the sinusoidal fixture from the CUDA suite. For user-supplied weights, the test reports quantization loss without imposing that limit.
+
+The backend handles batches of 1–16 tokens, with up to 64 distinct experts per eight-token dispatch. Expert slots use raw UE4M3 scales. To rebuild the embedded shaders (all but the original iGPU expert pair) after editing GLSL, run `python scripts/build_vk_router.py` with `glslc` and `spirv-val` on PATH.
+
+The test selects the first compatible discrete Vulkan 1.3 device with 32-lane compute subgroups, arithmetic and shuffle operations, FP16, INT16/64, buffer device addresses and host-visible coherent VRAM. Tested with synthetic data on an AMD Radeon RX 7800 XT under Windows. The existing `--enable-vk-igpu` option still targets integrated GPUs alongside CUDA.
+
 ## Benchmarks & Verification
 
 Single-stream (`c=1`), single device: **NVIDIA RTX 5060 Laptop 8 GB (`sm_120a`, 115 W)**, Intel Core Ultra 7 255H, 32 GB DDR5, NVMe SSD. Extensa `v0.8.0` running `Qwen4-35B-A3B-NVFP4` + `DFlash2` + `--kv-mode int4`, all 8/8 routed experts active.

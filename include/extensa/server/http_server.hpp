@@ -89,6 +89,9 @@ struct ServerHooks {
     std::function<void(uint16_t bound_port)> on_listening;
     // GPU owner thread only. Must not initialize CUDA while asleep.
     std::function<void()> idle_maintenance;
+    // GPU owner thread only. One short step of background work, repeated while no request waits.
+    // Returns false when nothing is left, then runs again after the next idle wait.
+    std::function<bool()> idle_step;
 };
 
 struct HttpRequest {
