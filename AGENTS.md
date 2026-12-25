@@ -53,7 +53,7 @@ One row per file or directory; public headers mirror `src/` under `include/exten
 | `src/models/qwen4_moe/ops_hc_ple.cu` | Hyper-connections, MoE router, gated shared expert, PLE dequant/conv, argmax and repetition penalty |
 | `src/models/qwen4_moe/dflash2.cpp`, `dflash2_ops.cu`, `spec_tree.cpp` | DFlash2 drafter and speculation trees |
 | `src/models/qwen4_moe/weights.cpp`, `config.cpp`, `lora*.{cpp,cu}` | Weight loading/packing, config parsing, LoRA |
-| `src/models/qwen4_moe/vk_layers.cpp`, `vk_model.cpp` | Decoder layers, sparse attention indexer, expert cache and full text model on a discrete Vulkan GPU, no CUDA (built only with `--vulkan` or `--vulkan-test-only`) |
+| `src/models/qwen4_moe/vk_layers.cpp`, `vk_model.cpp` | Decoder layers, sparse attention indexer, expert cache, DFlash2 drafter and full text model on a discrete Vulkan GPU, no CUDA (built only with `--vulkan` or `--vulkan-test-only`) |
 | `src/models/qwen4_moe/vk_engine.cpp` | Vulkan model behind the HTTP server: state snapshots, prefix reuse, sampling (built only with `--vulkan`) |
 | `src/models/qwen4_moe/vision.cpp`, `vision_ops.cu`, `vision_npu.cpp` | Vision encoder; `vision_npu.cpp` is built only with `--enable-npu-vision` |
 | `src/server/` | OpenAI/Anthropic-compatible HTTP server (`http_server.cpp`), Anthropic protocol, tool calling, JSON grammar |
@@ -61,6 +61,7 @@ One row per file or directory; public headers mirror `src/` under `include/exten
 | `src/core/cache_paths.hpp` | Shared `extensa_cache_root()` & XDG warm-profile path builder (optional LoRA key, legacy fallback) |
 | `tests/` | `extensa-test` sources: `test_main.cpp` (CLI/agent_setup/warm-path tests + registry), `test_core_server_{cache,protocol,serve}.cpp` (CPU-only), `test_qwen4_kernels_{phase,graph}.cpp` & `test_qwen4_phases_{vision_lora,decode,prefill,track}.cpp` (GPU parity), `test_prefill_qsa.cu` |
 | `tools/` | Dev-only Python verification harnesses: `bench_ab.py` (A/B/B/A judge), `bench_suite.py` (chat + long-context suite, `suites/`), `eval_kld.py` (deterministic KLD + `p95`/`max` over `dump-logits`), `lora_eval_gate.py` (LoRA release gate) |
+| `tools/launcher/` | Optional Windows front end for `extensa serve` (C# 5, WPF), built only with `--vulkan` on Windows |
 | `.github/workflows/` | `ci-linux.yml` (CUDA 12.8/13.1 + tool/env self-tests), `ci-windows.yml`, `release.yml` (tag-triggered draft Linux tarballs) |
 | `scripts/` | `check_env_docs.py` (enforces `docs/ENV.md` parity with `EXTENSA_*` reads) |
 | `docs/` | `STABILITY.md`, `ENV.md`, `HISTORY.md`, `SM61_DP4A_REPORT.md` (plus root `CONTRIBUTING.md`, `SECURITY.md`) |

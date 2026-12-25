@@ -109,7 +109,7 @@ export OPENAI_BASE_URL="http://127.0.0.1:8087/v1"  OPENAI_API_KEY="local-extensa
 
 ## Experimental Vulkan backend on discrete GPUs
 
-`extensa generate`, `extensa serve` and `extensa tokenize` can run without CUDA on a discrete Vulkan GPU (tested on an AMD Radeon RX 7800 XT under Windows). A conversation holds 32,768 tokens by default. `dump-logits`, `inspect`, images, LoRA and DFlash2 still require CUDA. This build also needs PCRE2, see the prerequisites above.
+`extensa generate`, `extensa serve` and `extensa tokenize` can run without CUDA on a discrete Vulkan GPU (tested on an AMD Radeon RX 7800 XT under Windows). A conversation holds 32,768 tokens by default. `dump-logits`, `inspect`, images and LoRA still require CUDA. This build also needs PCRE2, see the prerequisites above.
 
 ```sh
 python configure.py --vulkan   # on Windows, add --pcre2-dir <prefix>
@@ -118,9 +118,13 @@ ninja
 ./build/extensa serve <model_dir>   # OpenAI/Anthropic API on http://127.0.0.1:8087
 ```
 
-`serve` accepts local connections only and has no `--host` or `--api-key-file` option in this build. `--idle-sleep N` frees the VRAM after N idle seconds. While idle, `serve` loads the experts that past runs used most. Both commands record these uses when they end, in the file set by `--expert-profile` (default `extensa/warm-cache/` in the user cache directory).
+`serve` accepts local connections only and has no `--host` or `--api-key-file` option in this build. `--idle-sleep N` frees the VRAM and the host memory cache after N idle seconds. While idle, `serve` loads the experts that past runs used most. Both commands record these uses when they end, in the file set by `--expert-profile` (default `extensa/warm-cache/` in the user cache directory).
 
-By default the expert cache leaves about 3 GiB of VRAM free. `--expert-slots N` overrides its size at 1.69 MiB per expert. Run `extensa --help` for sampling options.
+On Windows, the build also produces `build\ExtensaLauncher.exe`, a window (in French) that starts and stops `serve`, changes its main settings, including the DFlash2 folder, and chats with the model. It is compiled with the .NET Framework compiler that ships with Windows.
+
+By default the expert cache leaves about 3 GiB of VRAM free. `--expert-slots N` overrides its size at 1.69 MiB per expert. `serve` also keeps experts that do not fit in VRAM in host memory: what is available at startup less 4 GiB, or the size given by `--ram-cache GIB` (0 for none). On the RX 7800 XT with 5.4 GiB of host memory, four 220-token answers ran at 60 to 71 tokens/s. Run `extensa --help` for sampling options.
+
+`--dflash DIR` loads the DFlash2 drafter (see [the download step](#quick-start)) with `generate` or `serve`. The answers stay identical, for 0.25 GiB of VRAM and as much host memory. With the same total host memory, the four answers above ran 5 to 20% faster, code gaining the most. Poems and other unpredictable text can be about 4% slower.
 
 `--ctx N` sets the context length, up to 262,144 tokens. The attention cache takes 11.6 KiB of VRAM per token with `generate`. `serve` allocates three such caches so that it can switch between three conversations without reading them again. A larger context therefore leaves less room for experts. On the RX 7800 XT, the first 5,700-token prompt after startup was read at about 280 tokens/s. Prompts are read in windows of up to 2,048 tokens, and a cancelled request stops at the end of its window.
 
@@ -149,6 +153,7 @@ On Windows the executable is `build\extensa-vulkan-test.exe`. All tests use synt
 | `--cache [model_dir [slots]]` | Test the VRAM expert cache. With a directory, stream the experts of layers 0–4 from safetensors through a cache of `slots` experts (default 512, minimum 128) and compare with fully resident layers. |
 | `--index [model_dir [tokens]]` | Test the sparse attention of layer 3 past 2048 tokens (default 4096): exact block selection and attention output. With a directory, load the layer from safetensors. |
 | `--model model_dir token_file slots [generate]` | Run the whole model on a file of whitespace-separated token IDs, report next-token loss, expert cache hits and speed, then print `generate` greedy token IDs. 6500 slots use about 13 GiB of VRAM. |
+| `--draft model_dir drafter_dir token_file slots generate` | Generate that many tokens after the prompt with the DFlash2 drafter, at temperatures 0 and 0.8, and check that the text and the kept state match single-token generation bit for bit. |
 | `--gdn [model_dir]` | Test Gated DeltaNet state and layer 0 linear attention. With a directory, load the five projections, convolution, decay parameters and norm weights from safetensors. |
 
 The Gated DeltaNet test runs Q6 QKV and Z projections, BF16 A and B projections, causal convolution, the recurrent update, gated RMSNorm and the Q6 output projection. It uses synthetic hidden states and transfers intermediate results via host memory between projections. Each of the 30 GDN layers keeps its own three-token convolution history and recurrent state on the GPU. The recurrence runs in FP32 within a window of 1–16 tokens and saves the state in FP16 at each commit. Position zero starts a new sequence. Further windows must append at the committed length. A preview leaves both buffers unchanged.

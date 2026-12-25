@@ -4,7 +4,7 @@
 
 Le programme autonome `extensa-vulkan-test.exe` exécute sur la Radeon les projections denses, le routage des experts, les experts NVFP4, la normalisation, l’attention causale et Gated DeltaNet, ainsi que des **couches Qwen4 complètes** (hyperconnexions, flux résiduels, GDN ou QSA, MoE, expert partagé, PLE). **Les huit scénarios ont réussi sans CUDA**, avec la validation Vulkan et la vérification des synchronisations activées.
 
-**Les commandes `extensa generate` et `extensa serve` fonctionnent sur la Radeon**, avec le vrai tokenizer, avec 32 768 tokens par défaut pour toute la conversation (option `--ctx`, 262 144 au plus). Les commandes `dump-logits` et `inspect`, les images, LoRA et DFlash2 demandent encore le moteur CUDA.
+**Les commandes `extensa generate` et `extensa serve` fonctionnent sur la Radeon**, avec le vrai tokenizer, avec 32 768 tokens par défaut pour toute la conversation (option `--ctx`, 262 144 au plus). Les commandes `dump-logits` et `inspect`, les images et LoRA demandent encore le moteur CUDA.
 
 ## Point de départ
 
@@ -14,6 +14,16 @@ Le programme autonome `extensa-vulkan-test.exe` exécute sur la Radeon les proje
 - Le dépôt proposait déjà un coprocesseur Vulkan expérimental pour confier certains experts à un GPU intégré. Nous avons étendu ce code au GPU dédié et créé une cible de test indépendante du moteur CUDA. Le mode intégré reste le mode par défaut de l’API existante.
 
 ## Reprendre rapidement sous Windows
+
+### Utiliser la fenêtre de lancement
+
+Double-cliquer sur `build\ExtensaLauncher.exe`, puis sur « Démarrer le moteur ». Quand l’état passe à « Prêt », écrire dans la page Discussion : Entrée envoie, Maj+Entrée va à la ligne.
+
+- La page Réglages explique chaque option. Les réglages « Réponses » s’appliquent à la question suivante, ceux de « Moteur » au prochain démarrage.
+- Fermer la fenêtre arrête aussi le moteur et libère la VRAM.
+- La discussion n’est pas enregistrée sur le disque.
+- La page Aide décrit les états du moteur et les pannes courantes. Le Journal affiche ses messages.
+- Le thème est sombre par défaut. Le bouton en bas à gauche passe au thème clair.
 
 ### Poser une question au modèle
 
@@ -192,7 +202,7 @@ Les premiers passages ne sont pas garantis à froid, car Windows pouvait déjà 
 
 ### 9. Commande `generate`
 
-- [main_vulkan.cpp](src/main_vulkan.cpp) fournit `generate` et `tokenize` dans un exécutable `extensa.exe` sans CUDA. Une option réservée au moteur CUDA (`--image`, `--lora`, `--dflash`…) est refusée avec un message.
+- [main_vulkan.cpp](src/main_vulkan.cpp) fournit `generate` et `tokenize` dans un exécutable `extensa.exe` sans CUDA. Une option réservée au moteur CUDA (`--image`, `--lora`…) est refusée avec un message.
 - L’échantillonnage suit celui du moteur CUDA : pénalité de répétition, puis token le plus probable ou tirage avec température, `top-k` et `top-p`. Le tirage dépend de la graine et de la position. Il se fait sur le CPU.
 - Sans `--expert-slots`, le nombre d’emplacements vient de la taille de la VRAM, avec environ 3 Gio laissés aux autres programmes : 6 125 emplacements et 12,8 Gio sur cette carte avec le contexte par défaut.
 
@@ -314,6 +324,74 @@ L’éviction du cache a dû suivre. Avec l’ancien oubli de 0,96 par token, un
 
 Chaque durée vient d’un seul essai. Le profil venait de deux autres textes, mais l’un d’eux partage la langue et le style du README. Les questions suivantes ne changent pas : le cache est déjà rempli.
 
+### 14. Fenêtre de lancement
+
+- `ExtensaLauncher.exe` est une application WPF en C# 5. `configure.py --vulkan` la compile avec le compilateur du .NET Framework fourni par Windows, sans rien installer. Elle doit rester à côté de `extensa.exe`.
+- Elle lance `extensa serve` sans console, suit son état dans les messages du moteur et discute par `/v1/chat/completions`.
+- L’arrêt passe par Ctrl+C, pour que le moteur enregistre son profil d’experts. Sans réponse après 30 secondes, elle le coupe. Un objet de tâche Windows garantit que le moteur ne survit pas à la fenêtre.
+- `Launcher.xaml` contient la mise en page et les textes. Les couleurs des deux thèmes sont dans le tableau `Palette` de `Launcher.cs`.
+- Les réglages sont conservés dans `%LOCALAPPDATA%\extensa\launcher.ini`.
+- Le réglage « Accélération DFlash2 » passe `--dflash` au moteur (section 16). La première fois, la fenêtre cherche `Models\Qwen4-35B-A3B-Dflash2` à la racine de chaque disque. Un champ vide désactive l’ébauche.
+- Essayé avec le vrai modèle : démarrage, discussion à plusieurs questions, interruption, arrêt, port occupé, mise en veille et réveil. Avec DFlash2 : réponse, mauvais dossier, fichier abîmé et champ vide.
+
+### 15. Accélération de la génération
+
+Vitesse de `serve` après préchargement, quatre questions différentes de 220 tokens au plus, température 0, contexte de 32 768 tokens, deux passages alternés avant et après :
+
+| Version | Tokens par seconde, par question | Moyenne |
+|---|---|---|
+| Avant | 36, 30, 35, 37 | 34,6 |
+| Après, sans cache en mémoire vive (`--ram-cache 0`, un passage) | 50, 41, 48, 51 | 46,9 |
+| Après, avec 5,4 Gio de mémoire vive | 70, 60, 70, 71 | 67,3 |
+
+Les réponses sont identiques au caractère près dans les trois cas. `generate`, qui part toujours d’un cache vide, passe de 31 à 40 tokens par seconde. La mémoire vive libre au démarrage compte beaucoup : avec 3,5 Gio de cache, un essai a donné 55 tokens par seconde.
+
+Avant ces changements, un token de `generate` prenait 33 ms : 16 de calcul, environ 7 d’allers-retours entre le processeur et la carte, et 9,6 de lecture d’experts sur le SSD.
+
+- **Produits BF16 et Q6.** Les shaders attendaient chaque lecture mémoire avant de lancer la suivante. Ils en lancent maintenant jusqu’à 16 à la fois, dans le même ordre d’addition, donc avec le même résultat. Le calcul passe de 16 à 10 ms par token. La même idée appliquée à `rmsnorm.comp` changeait les arrondis pour un gain de 0,3 ms : elle n’a pas été gardée.
+- **Un seul flux par token.** Les fenêtres de 1 à 8 tokens sont envoyées d’avance, couche après couche. Après chaque routeur, la carte écrit les experts choisis, et la partie suivante attend un sémaphore chronologique que le processeur débloque une fois les experts trouvés ou lus. Il n’y a plus d’aller-retour complet par couche. Un événement Vulkan (`vkCmdWaitEvents`) serait environ 10 % plus rapide, mais la norme interdit de le débloquer après l’envoi, et la carte resterait occupée pendant l’attente.
+- **Cache en mémoire vive.** Un expert évincé de la carte est copié en mémoire vive au lieu d’être oublié. Le relire prend environ 0,1 ms, contre 0,9 ms depuis le SSD. Le cache de fichiers de Windows ne suffisait pas : les experts n’y restaient pas. `serve` prend au démarrage la mémoire disponible moins 4 Gio, et la remplit pendant le préchargement. `--ram-cache` fixe une autre taille en Gio, ou 0 pour s’en passer. Cette mémoire est rendue à l’arrêt et en veille.
+- **File de calcul.** Le moteur utilise une file sans graphisme. Avec la file graphique, une attente de 300 ms figeait l’affichage pendant 320 ms. Maintenant, l’image la plus lente mesurée pendant une réponse est de 18 ms.
+- **Pannes provoquées dans une copie du code.** Un disque bloqué 2,5 s retarde la réponse sans la changer. Une lecture en échec renvoie une erreur 500, puis le serveur répond de nouveau normalement.
+- **Limite de VRAM.** Avec `serve` et 32 768 tokens de contexte, 6 000 emplacements se chargent et 6 500 échouent. Le choix automatique en prend 5 505, ou 5 351 avec l’ébauche de la section 16.
+
+Pistes essayées sans gain notable : lire les experts avec 2, 4 ou 6 fils d’exécution, découper les lectures, et changer la vitesse d’oubli du cache. Une simulation sur les accès réels confirme que la valeur actuelle est la bonne.
+
+### 16. Génération spéculative avec DFlash2
+
+[DFlash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) est un petit modèle (0,8 Go) qui devine les tokens suivants à partir des activations du grand. Le grand modèle vérifie ensuite plusieurs propositions en une seule fenêtre, et ne garde que celles qu’il aurait choisies lui-même. L’option `--dflash DOSSIER` l’active pour `generate` et `serve`.
+
+```powershell
+.\build\extensa.exe serve C:\Models\Qwen4-35B-A3B-NVFP4 --dflash C:\Models\Qwen4-35B-A3B-Dflash2
+```
+
+Vitesse de `serve` en tokens par seconde, avec les quatre questions de la section 15, à mémoire vive totale égale (5,4 Gio, ébauche comprise), deux passages alternés :
+
+| Question | Sans ébauche | Avec ébauche | Écart |
+|---|---|---|---|
+| Récit en français | 67,6 | 70,9 | +5 % |
+| Code Python | 58,5 | 69,9 | +20 % |
+| Conseils en français | 68,8 | 73,0 | +6 % |
+| Explication en anglais | 69,9 | 77,7 | +11 % |
+| Moyenne | 65,8 | 72,7 | +10 % |
+
+- **Même texte.** Les réponses sont identiques avec et sans ébauche, à température 0 comme avec tirage au sort. Les propositions sont tirées avec le même nombre aléatoire que le grand modèle à la même position. Pour cela, une fenêtre de 1 à 8 tokens donne au bit près le résultat des mêmes tokens un par un. L’arrondi des experts et de l’état GDN a changé, donc un texte peut différer de celui des versions précédentes. La perplexité reste la même : 12,98 et 4,42 sur les deux textes d’essai.
+- **Cas défavorables.** Sur des poèmes et des listes de noms inventés, l’ébauche fait perdre environ 4 % (76,1 contre 73,1 tokens par seconde à température 0, 71,4 contre 68,3 à température 1). Elle se met en pause, pour 16 tokens au plus, quand elle coûte plus qu’elle ne rapporte. Sans ces pauses, la perte atteignait 8 %.
+- **Lecture des questions.** Elle est 3 à 7 % plus lente, car il reste 154 emplacements d’experts en moins sur la carte.
+- **Mémoire.** L’ébauche prend 0,25 Gio de VRAM et autant de mémoire vive.
+- **Durée d’un tour.** Environ 4 ms pour proposer, puis 13 à 14 ms pour vérifier un token et 5 à 6 ms par token en plus (jusqu’à 9 dans du code). La largeur de la fenêtre suit la confiance annoncée par l’ébauche.
+- **Limite restante.** Chaque token vérifié demande ses propres experts, et ceux qui manquent sont lus sur le SSD. Plus de mémoire vive libre augmente donc le gain.
+- **Contraintes de format.** Quand une grammaire JSON ou un appel d’outil impose des tokens, le serveur avance d’un token à la fois.
+- **Reprise.** Si une séquence d’arrêt coupe la réponse au milieu d’un tour, la question suivante repart d’un point enregistré plus ancien. Le résultat est le même, avec un peu plus de lecture.
+
+Vérifications :
+
+- `extensa-vulkan-test --draft MODELE EBAUCHE TOKENS EMPLACEMENTS N` compare chaque texte et l’état conservé à une génération token par token, aux températures 0 et 0,8. Il réussit sur trois textes, jusqu’à 2 302 tokens, et sous la couche de validation Vulkan avec contrôle de synchronisation.
+- 21 requêtes au serveur donnent les mêmes réponses avec et sans ébauche : JSON imposé, appels d’outils, séquence d’arrêt, tirage, pénalité de répétition, conversation reprise, réponse coupée, API Anthropic.
+- Un disque bloqué ou une lecture en échec pendant une réponse n’affecte pas les réponses suivantes.
+
+Pistes essayées sans gain : retirer la fin de la fenêtre quand trop d’experts manquent, découper les lectures sur le SSD, et lire sans le cache de Windows.
+
 ## Validation sur la RX 7800 XT
 
 ### Les huit scénarios exécutés
@@ -420,11 +498,11 @@ Les résidus d’entrée et l’embedding PLE restent synthétiques. Sur les mat
 | [main_vulkan.cpp](src/main_vulkan.cpp) | Commandes `generate`, `serve` et `tokenize` sans CUDA |
 | [vk_engine.hpp](include/extensa/models/qwen4_moe/vk_engine.hpp) et [vk_engine.cpp](src/models/qwen4_moe/vk_engine.cpp) | Moteur Vulkan du serveur : reprise de conversation et échantillonnage |
 | [vk_api.hpp](src/ops/vk_api.hpp) | Déclarations Vulkan minimales partagées par les deux moteurs |
+| [Ébauche DFlash2](src/ops/shaders/) | `df_common.glsl`, `df_conv.comp`, `df_prep.comp`, `df_attention.comp` |
 | [Shaders de couche](src/ops/shaders/) | `layer_refs.glsl`, `hc_silu.comp`, `hc_mix.comp`, `hc_residual.comp`, `swiglu.comp`, `gemm_common.glsl`, `gemm_q6.comp`, `gemm_bf16.comp`, `nvfp4_common.glsl`, `moe_plan.comp`, `expert_up.comp`, `expert_down.comp`, `expert_up_gemm.comp`, `expert_down_gemm.comp`, `moe_shared.comp`, `ple_gate.comp`, `ple_conv.comp`, `qsa_index.comp`, `qsa_score.comp`, `qsa_select.comp` |
 | [test_vulkan_layer.cpp](tests/test_vulkan_layer.cpp) | Référence CPU et tests des couches complètes |
 | [test_vulkan_attention.cpp](tests/test_vulkan_attention.cpp) et [test_vulkan_gdn.cpp](tests/test_vulkan_gdn.cpp) | Tests des projections, de l’attention, des caches et de la récurrence |
 
 ## Prochaines étapes proposées
 
-1. Réduire le coût par token. À 6 500 emplacements, l’essentiel des experts est déjà en VRAM : mesurer séparément les 40 soumissions, les lectures et le calcul avant de choisir.
-2. Mesurer la fidélité sur modèle complet avec [eval_kld.py](tools/eval_kld.py) et le débit avec [bench_ab.py](tools/bench_ab.py). La cible du dépôt est une divergence KL au plus égale à 0,025 face à la référence BF16 avec cache KV INT8. Cette mesure reste à effectuer.
+1. Mesurer la fidélité sur modèle complet avec [eval_kld.py](tools/eval_kld.py) et le débit avec [bench_ab.py](tools/bench_ab.py). La cible du dépôt est une divergence KL au plus égale à 0,025 face à la référence BF16 avec cache KV INT8. Cette mesure reste à effectuer.
