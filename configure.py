@@ -602,6 +602,18 @@ def generate_vulkan(args, target_os):
                 rules += [f'  flags = {"/MT" if use_mt else "/MD"} {"/DPCRE2_STATIC " if static else ""}'
                           f'"/I{_win_join(pcre2, "include")}"'.replace(":", "$:"),
                           f'  libs = "{_win_join(pcre2, "lib", lib)}" shell32.lib ws2_32.lib'.replace(":", "$:")]
+        # The optional window needs the C# compiler that ships with Windows.
+        net = _win_join(os.environ.get("WINDIR", r"C:\Windows"), "Microsoft.NET", "Framework64", "v4.0.30319")
+        if args.vulkan and os.path.isfile(_win_join(net, "csc.exe")):
+            wpf = ["PresentationFramework", "PresentationCore", "WindowsBase"]
+            refs = [_win_join(net, "WPF", f"{name}.dll") for name in wpf]
+            refs += ["System.Xaml.dll", "System.Net.Http.dll", "System.Web.Extensions.dll", "System.Windows.Forms.dll"]
+            command = (f'"{_win_join(net, "csc.exe")}" /nologo /utf8output /codepage:65001 /target:winexe /platform:x64 /optimize+ '
+                       + " ".join(f'"/r:{ref}"' for ref in refs)
+                       + r" /win32icon:tools\launcher\Launcher.ico /resource:tools\launcher\Launcher.xaml,Launcher.xaml /out:$out tools\launcher\Launcher.cs")
+            rules += ["rule launcher", f"  command = {command}",
+                      "build build/ExtensaLauncher.exe: launcher tools/launcher/Launcher.cs | tools/launcher/Launcher.xaml tools/launcher/Launcher.ico"]
+            binaries.append("build/ExtensaLauncher.exe")
     else:
         opt = "-O0 -g" if args.debug else "-O3"
         rules = [
